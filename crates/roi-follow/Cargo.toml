@@ -1,0 +1,10 @@
+[package]
+name = "buttercup-roi-follow"
+version = "0.1.0"
+edition = "2021"
+description = "Buttercup's projected-pivot band/eye-crop scheduler (src/pivot_region_scheduler.rs), shared with the Stargate render session's virtual Buttercup host"
+
+[lib]
+path = "../../src/pivot_region_scheduler.rs"
+
+[workspace]

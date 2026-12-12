@@ -7,7 +7,7 @@
 //! probabilities. Scheduling does not certify a limbus or optimize SN-FEIDA.
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Config {
+pub struct Config {
     pub sensor_size: [u32; 2],
     pub band_height: u32,
     pub roi_size: [u32; 2],
@@ -22,10 +22,21 @@ pub(crate) struct Config {
     pub residency_bonus: f64,
     /// Preferred spare scan lines around the projected-support-centered crops.
     pub band_guard_px: u32,
+    /// Keep a planned crop wherever its guarded support still fits (true), or
+    /// re-center it unless it is within eight pixels of the preferred origin.
+    pub crop_hold: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
+        Self::defaults(crop_hold_enabled())
+    }
+}
+
+impl Config {
+    /// The scheduler's allowances with an explicit crop-hold choice; no
+    /// environment read. Simulated hosts drive the scheduler through this.
+    const fn defaults(crop_hold: bool) -> Self {
         Self {
             sensor_size: [8000, 6000],
             band_height: 576,
@@ -40,11 +51,22 @@ impl Default for Config {
             uncertainty_growth_px_s: 40.0,
             residency_bonus: 0.35,
             band_guard_px: 64,
+            crop_hold,
         }
     }
-}
 
-impl Config {
+    /// `for_geometry` with the crop hold stated by the caller instead of read
+    /// from BUTTERCUP_CROP_HOLD (render-session's virtual Buttercup host).
+    #[allow(dead_code)]
+    pub fn for_geometry_crop_hold(sensor_size: [u32; 2], band_height: u32, roi_size: [u32; 2], crop_hold: bool) -> Self {
+        Self {
+            sensor_size,
+            band_height,
+            roi_size,
+            ..Self::defaults(crop_hold)
+        }
+    }
+
     pub fn for_geometry(sensor_size: [u32; 2], band_height: u32, roi_size: [u32; 2]) -> Self {
         Self {
             sensor_size,
@@ -85,7 +107,7 @@ impl Config {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PivotObservation {
+pub struct PivotObservation {
     pub identity: u64,
     pub source_lineage: u64,
     pub source_timestamp_ns: u64,
@@ -134,7 +156,7 @@ impl PivotObservation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SensorRect {
+pub struct SensorRect {
     pub x: u32,
     pub y: u32,
     pub width: u32,
@@ -142,7 +164,7 @@ pub(crate) struct SensorRect {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Residency {
+pub enum Residency {
     Resident,
     EvictedBand,
     EvictedCapacity,
@@ -153,7 +175,7 @@ pub(crate) enum Residency {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct RegionDecision {
+pub struct RegionDecision {
     pub identity: u64,
     pub rect: Option<SensorRect>,
     pub status: Residency,
@@ -161,7 +183,7 @@ pub(crate) struct RegionDecision {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Schedule {
+pub struct Schedule {
     pub band_y: u32,
     pub regions: Vec<RegionDecision>,
 }
@@ -191,7 +213,7 @@ fn crop_hold_enabled() -> bool {
 }
 
 #[derive(Debug)]
-pub(crate) struct PivotRegionScheduler {
+pub struct PivotRegionScheduler {
     config: Config,
     tracks: Vec<Track>,
     last_plan: Option<(u64, Schedule)>,
@@ -365,7 +387,7 @@ impl PivotRegionScheduler {
                 // into the next solve. Move only when the support would leave.
                 if previous >= ranges[axis][0]
                     && previous <= ranges[axis][1]
-                    && (crop_hold_enabled() || previous.abs_diff(preferred[axis]) <= 8)
+                    && (c.crop_hold || previous.abs_diff(preferred[axis]) <= 8)
                 {
                     preferred[axis] = previous;
                 }
