@@ -339,6 +339,9 @@ mod cuda {
         pub store: nn::VarStore,
         pub net: Net,
         pub raw_native: bool,
+        /// Weights not on the compat model list (camera_frame_meta) take the
+        /// forward frame path and require stamped camera state per source.
+        pub forward_path: bool,
     }
     impl Model {
         pub fn load(path: &Path) -> Result<Self, String> {
@@ -355,7 +358,9 @@ mod cuda {
             );
             store.load(path).map_err(|e| format!("load student: {e}"))?;
             store.freeze();
-            Ok(Self { store, net, raw_native })
+            let forward_path = crate::sam31_outer::camera_frame_meta::listed_name(
+                &crate::sam31_outer::camera_frame_meta::model_sha256(path)?).is_none();
+            Ok(Self { store, net, raw_native, forward_path })
         }
         pub fn infer(&self, image: &[u8]) -> Result<Tensor, String> {
             if self.raw_native {return Err("RAW student rejects display RGB input".into());}
@@ -375,7 +380,18 @@ mod cuda {
         /// Synchronization is opt-in for stage benchmarks (whole device, so
         /// claims must disclose other CUDA work); normal workers synchronize
         /// their own stream through existing mask materialization.
+        /// Forward-path input contract (docs/camera-frame-meta.md): the stamped
+        /// camera state of this exact source, in `CameraState::INPUT_NAMES`
+        /// order. Compat-path (listed) weights take no camera input.
+        pub fn camera_inputs(&self, source:&RawFrame)->Result<Option<[f32;8]>,String> {
+            if !self.forward_path {return Ok(None);}
+            source.camera_state.map(|state|Some(state.inputs())).ok_or_else(||format!(
+                "forward-path student weights need stamped camera state (FRAME_META) for eye {} sequence {}",
+                source.eye_index,source.sequence))
+        }
+
         pub fn infer_source(&self, source:&Arc<RawFrame>, timing:bool)->Result<(Tensor,[f64;3]),String> {
+            let _camera_inputs=self.camera_inputs(source)?;
             let start=Instant::now();
             let input=if self.raw_native {
                 let values=prepare_raw(source)?;
@@ -446,7 +462,7 @@ mod cuda {
                 width,
                 height,
                 registration_anchor: None,
-                pupil_component_seed: None,
+                pupil_component_seed: None, camera_state: None,
                 pixels: Arc::new(crate::raw10::try_unpack_raw10(
                     &bytes,
                     width,
@@ -1430,7 +1446,7 @@ mod cuda {
             width,
             height,
             registration_anchor: None,
-            pupil_component_seed: None,
+            pupil_component_seed: None, camera_state: None,
             pixels: Arc::new(crate::raw10::try_unpack_raw10(
                 &bytes,
                 width,

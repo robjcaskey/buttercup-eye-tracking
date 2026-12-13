@@ -342,6 +342,11 @@ impl Hub {
         }
     }
 
+    /// One automatic-exposure step with the source key of the packet it metered.
+    pub fn exposure_step(&self, step: Value) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).scene_event("exposure_step", step);
+    }
+
     pub fn dropped_source(&self, clock: Value, reason: &str) {
         self.dropped_source_event(clock, reason, None, Some(false));
     }

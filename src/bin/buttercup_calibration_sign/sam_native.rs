@@ -44,7 +44,7 @@ pub fn input_rgb(input: &Input) -> Result<Vec<u8>> {
         width: w,
         height: h,
         registration_anchor: None,
-        pupil_component_seed: None,
+        pupil_component_seed: None, camera_state: None,
         pixels: Arc::new(input.raw.clone()),
     });
     let strip = sam::diagnostic_quantized_adapters(&vec![raw; sam::HISTORY_FRAMES])?

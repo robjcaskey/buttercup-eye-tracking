@@ -156,7 +156,7 @@ pub(super) mod tests {
         let pixels = (0..384*256).map(|i|if ellipse_coordinate(((i%384) as f64,(i/384) as f64),candidate)<1.0 {100} else {700}).collect();
         let source = RawFrame { eye_index:1,sequence:79,timestamp_ns:1_234_567_890,
             sensor_x:400,sensor_y:800,width:384,height:256,pixels:Arc::new(pixels),
-            registration_anchor:None,pupil_component_seed:None };
+            registration_anchor:None,pupil_component_seed:None,camera_state:None };
         let image = raw_luma(&[Arc::new(source.clone())]).remove(0);
         let points = baseline.dense_points(96);
         let review = OuterMaskFitReview { ellipse:baseline, source_component_area_px:13000.0,

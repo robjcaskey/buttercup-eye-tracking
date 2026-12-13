@@ -43,7 +43,7 @@ fn student_segment(
         width: n("width") as usize,
         height: n("height") as usize,
         registration_anchor: None,
-        pupil_component_seed: None,
+        pupil_component_seed: None, camera_state: None,
         pixels: Arc::new(input.raw.clone()),
     });
     let (logits, _) = model.infer_source(&raw, false)?;

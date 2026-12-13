@@ -64,6 +64,9 @@ firmware and device-side control live elsewhere.
 For reboot, hotplug, missing-service and ownership failures, see the
 [camera startup and recovery guide](docs/camera-startup.md). Connection logs
 identify the failed stage and the external Podbay steps needed to restore it.
+Per-frame camera state (Podbay `FRAME_META 1`, packet version 2), the
+hard-coded compat model list and the input contract for new models are
+described in [camera frame metadata](docs/camera-frame-meta.md).
 
 Coarse semantic reacquisition uses the MediaPipe Tasks C ABI directly from
 Rust. It consumes a lossless 500x375 GRAY16 sensor overview, converts the

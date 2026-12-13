@@ -23,7 +23,7 @@ pub(crate) fn source_frames(input:&Path, start:usize, count:usize)
             eye_index:integer(meta,"eye_id")?.checked_sub(1).filter(|eye|*eye<2).ok_or("invalid eye id")? as usize,
             sequence:integer(meta,"sequence")?,timestamp_ns:integer(meta,"timestamp_ns")?,
             sensor_x:integer(meta,"sensor_x")? as u32,sensor_y:integer(meta,"sensor_y")? as u32,
-            width,height,registration_anchor:None,pupil_component_seed:None,
+            width,height,registration_anchor:None,pupil_component_seed:None,camera_state:None,
             pixels:Arc::new(raw10::try_unpack_raw10(&packed,width,height,integer(meta,"stride")? as usize)?),
         });
         Ok((row,frame))
@@ -317,7 +317,7 @@ where I:Iterator<Item=Result<(Value,Arc<sam31_outer::RawFrame>),String>>,
     let warmup=Instant::now();
     let blank=std::array::from_fn(|eye|Arc::new(sam31_outer::RawFrame {
         eye_index:eye,sequence:1,timestamp_ns:1,sensor_x:0,sensor_y:0,width:420,height:280,
-        pixels:Arc::new(vec![0;420*280]),registration_anchor:None,pupil_component_seed:None,
+        pixels:Arc::new(vec![0;420*280]),registration_anchor:None,pupil_component_seed:None,camera_state:None,
     }));
     if client.submit_source_group(blank,target,sam31_outer::OUTER_IRIS_PROMPT,0,[0;2],[None,None])
         !=sam31_outer::SubmitOutcome::Accepted {return Err("offered replay warmup failed".into());}

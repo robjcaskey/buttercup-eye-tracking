@@ -931,7 +931,7 @@ pub(crate) fn review(args: impl Iterator<Item = String>) -> Result<(), String> {
                             width: w,
                             height: h,
                             registration_anchor: None,
-                            pupil_component_seed: None,
+                            pupil_component_seed: None, camera_state: None,
                             pixels: std::sync::Arc::new(raw),
                         }),
                         o,

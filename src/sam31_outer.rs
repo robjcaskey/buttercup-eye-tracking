@@ -23,6 +23,9 @@ mod pipeline;
 #[path = "sam31_student.rs"]
 pub mod student;
 
+#[path = "camera_frame_meta.rs"]
+pub mod camera_frame_meta;
+
 #[path = "sam31_boundary_logits.rs"]
 pub mod boundary_logits;
 
@@ -90,6 +93,13 @@ fn prompt_bundle_path(model: &Path) -> PathBuf {
     std::env::var_os("BUTTERCUP_SAM31_PROMPT_BUNDLE")
         .map(PathBuf::from)
         .unwrap_or_else(|| model.with_file_name("sam31_semantic_prompts_cuda_bf16.pt"))
+}
+
+/// Learned-weight files a SAM31 client started for `model` loads (graph and
+/// tracker weights); used to decide the camera frame path. Prompt bundles are
+/// encoded text prompts the in-viewer editor can regenerate, not models.
+pub fn sam31_model_files(model: &Path) -> Vec<PathBuf> {
+    vec![model.to_path_buf(), tracker_bundle_path()]
 }
 
 fn tracker_bundle_path() -> PathBuf {
@@ -222,6 +232,10 @@ pub struct RawFrame {
     /// pupil comes from the pupil prompt, constrained by its own SAM outer
     /// ellipse and untouched source-exposure RAW evidence.
     pub pupil_component_seed: Option<(f64, f64)>,
+    /// Camera state stamped by Podbay for this exposure (packet version 2).
+    /// Present only on the forward frame path; compat-path and offline
+    /// sources carry `None`. Forward-path models require it as model input.
+    pub camera_state: Option<camera_frame_meta::CameraState>,
     pub pixels: Arc<Vec<u16>>,
 }
 
@@ -605,7 +619,7 @@ pub(crate) fn proposal_raw_outer_admitted(proposal:&ProposalMasks)->bool {
     let frame=Arc::new(RawFrame {eye_index:proposal.eye_index,sequence:proposal.source_sequence,
         timestamp_ns:proposal.source_timestamp_ns,sensor_x:proposal.source_sensor_origin.0,
         sensor_y:proposal.source_sensor_origin.1,width:proposal.source_width,height:proposal.source_height,
-        registration_anchor:None,pupil_component_seed:None,pixels:Arc::clone(&proposal.source_raw)});
+        registration_anchor:None,pupil_component_seed:None,camera_state:None,pixels:Arc::clone(&proposal.source_raw)});
     raw_luma(&[frame]).first().is_some_and(|image|live_detector_raw_gate_passes(raw_ring_support(image,review.ellipse)))
 }
 
@@ -3709,7 +3723,7 @@ mod photometric_adapter_tests {
         Arc::new(RawFrame {
             eye_index: 0, sequence, timestamp_ns: sequence * 20_000_000,
             sensor_x: origin.0, sensor_y: origin.1, width, height,
-            registration_anchor: None, pupil_component_seed: None, pixels: Arc::new(pixels),
+            registration_anchor: None, pupil_component_seed: None, camera_state: None, pixels: Arc::new(pixels),
         })
     }
 
@@ -9055,7 +9069,7 @@ mod runtime {
                 prompt_generation:7,tracking_epoch:9,eye_index:1,
                 frames:vec![Arc::new(RawFrame {eye_index:1,sequence:456,timestamp_ns:123_456_789,
                     sensor_x:400,sensor_y:800,width:12,height:8,pixels:Arc::new(vec![17;96]),
-                    registration_anchor:None,pupil_component_seed:None})],motion:None,
+                    registration_anchor:None,pupil_component_seed:None,camera_state:None})],motion:None,
                 prompt_bundle:PromptBundle {revision:7,path:"unused-test-prompt".into()},source_group_claimed:None}
         }
         fn partial(prompt_index:usize,masks:Vec<ProposalMask>)->LiveTemporalOuterProposal {
@@ -9609,7 +9623,7 @@ mod tests {
                 eye_index: eye, sequence, timestamp_ns: n("timestamp_ns"),
                 sensor_x: n("sensor_x") as u32, sensor_y: n("sensor_y") as u32,
                 width: n("width") as usize, height: n("height") as usize,
-                pixels: Arc::new(pixels), registration_anchor: None, pupil_component_seed: None,
+                pixels: Arc::new(pixels), registration_anchor: None, pupil_component_seed: None, camera_state: None,
             }));
         }
         frames.into_values().filter(|pair| pair.iter().all(Option::is_some)).collect()
@@ -9830,7 +9844,7 @@ mod tests {
             prompt_generation: revision, tracking_epoch: epoch, eye_index: 0,
             frames: vec![Arc::new(RawFrame { eye_index: 0, sequence, timestamp_ns: sequence*100,
                 sensor_x: 100, sensor_y: 200, width: 12, height: 8, pixels: Arc::new(vec![0;96]),
-                registration_anchor: None, pupil_component_seed: None })], motion: None,
+                registration_anchor: None, pupil_component_seed: None, camera_state: None })], motion: None,
             prompt_bundle: PromptBundle { revision, path: format!("prompt-{revision}").into() },
             source_group_claimed: None,
         });
@@ -9871,7 +9885,7 @@ mod tests {
         let frames=|time| std::array::from_fn(|eye|Arc::new(RawFrame {
             eye_index:eye,sequence:time+eye as u64*900,timestamp_ns:time*100,
             sensor_x:100+eye as u32*200,sensor_y:100,width:12,height:8,
-            pixels:Arc::new(vec![100;96]),registration_anchor:None,pupil_component_seed:None,
+            pixels:Arc::new(vec![100;96]),registration_anchor:None,pupil_component_seed:None,camera_state:None,
         }));
         let submit=|time|client.submit_source_group(frames(time),Target::OuterLimbus,0,1,[1;2],[None,None]);
         for time in 1..1000 {assert_eq!(submit(time),SubmitOutcome::Accepted);}
@@ -9913,7 +9927,7 @@ mod tests {
                 eye_index: eye, sequence: 11, timestamp_ns: 500_000_000,
                 sensor_x: 100 + eye as u32 * 200, sensor_y: 100,
                 width: 12, height: 8, pixels: Arc::new(vec![100; 96]),
-                registration_anchor: None, pupil_component_seed: None,
+                registration_anchor: None, pupil_component_seed: None, camera_state: None,
             })
         ]));
         let submit = |eye| client.submit_history(&histories[eye], Target::OuterLimbus, 0, 7, 8);
@@ -10453,7 +10467,7 @@ mod tests {
                     width: 24,
                     height: 24,
                     registration_anchor: None,
-                    pupil_component_seed: None,
+                    pupil_component_seed: None, camera_state: None,
                     pixels: Arc::new(pixels),
                 })
             })
@@ -11049,7 +11063,7 @@ mod tests {
                     width: FRAME_WIDTH,
                     height: FRAME_HEIGHT,
                     registration_anchor: None,
-                    pupil_component_seed: None,
+                    pupil_component_seed: None, camera_state: None,
                     pixels: Arc::new(unpack_reference_raw10(&payload)),
                 })
             })

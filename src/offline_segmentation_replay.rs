@@ -4931,7 +4931,7 @@ where I: Iterator<Item = String> {
             eye_index:0,sequence:meta["sequence"].as_u64().unwrap_or(index as u64),
             timestamp_ns:meta["timestamp_ns"].as_u64().unwrap_or(index as u64+1),
             sensor_x:integer(&meta,"sensor_x")? as u32,sensor_y:integer(&meta,"sensor_y")? as u32,
-            width,height,registration_anchor:None,pupil_component_seed:None,
+            width,height,registration_anchor:None,pupil_component_seed:None,camera_state:None,
             pixels:Arc::new(raw10::try_unpack_raw10(&packed,width,height,integer(&meta,"stride")? as usize)?),
         });
         case["pupil_refit"] = outer.map_or(Value::Null,|outer| {
@@ -4989,7 +4989,7 @@ where I: Iterator<Item = String> {
         frames.push(Arc::new(sam31_outer::RawFrame {
             eye_index: 0, sequence: integer(record, "sequence")?, timestamp_ns: integer(record, "timestamp_ns")?,
             sensor_x: integer(record, "sensor_x")? as u32, sensor_y: integer(record, "sensor_y")? as u32,
-            width, height, registration_anchor: None, pupil_component_seed: None,
+            width, height, registration_anchor: None, pupil_component_seed: None, camera_state: None,
             pixels: Arc::new(raw10::try_unpack_raw10(&packed, width, height, integer(record, "stride")? as usize)?),
         }));
     }
@@ -5287,7 +5287,7 @@ where I: Iterator<Item = String> {
         let frame = Arc::new(sam31_outer::RawFrame {
             eye_index: 0, sequence, timestamp_ns: timestamp,
             sensor_x: origin.0, sensor_y: origin.1, width, height,
-            registration_anchor: None, pupil_component_seed: None,
+            registration_anchor: None, pupil_component_seed: None, camera_state: None,
             pixels: Arc::new(pixels),
         });
         let independent_motion = motion_tracker.observe(frame.pixels.clone(),width,height,origin.0,origin.1);
@@ -5511,7 +5511,7 @@ where
             width,
             height,
             registration_anchor: None,
-            pupil_component_seed: None,
+            pupil_component_seed: None, camera_state: None,
             pixels: raw.clone(),
         })]);
         let deadline = Instant::now() + Duration::from_secs(60);

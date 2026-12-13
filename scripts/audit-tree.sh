@@ -47,6 +47,7 @@ mapfile -t unexpected_files < <(
       ./docs/sclera-measurement-requirements.md \
       ./docs/camera-mount-assumption.md \
       ./docs/camera-startup.md \
+      ./docs/camera-frame-meta.md \
       ./docs/calibration-playback.md \
       ./docs/raw-recording-evidence.md \
       ./docs/presence-cooperation.md \
@@ -223,6 +224,7 @@ mapfile -t unexpected_files < <(
       ./src/gaze_focus/soft.rs \
       ./src/presence_protocol.rs \
       ./src/camera_cooperation.rs \
+      ./src/camera_frame_meta.rs \
       ./src/tracking_demand.rs \
       ./src/camera_cooperation/presence.rs \
       ./src/camera_cooperation/podbay.rs \

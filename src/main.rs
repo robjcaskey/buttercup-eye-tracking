@@ -155,6 +155,7 @@ use winit::event_loop::OwnedDisplayHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
 const HEADER_BYTES: usize = 64;
+use sam31_outer::camera_frame_meta::{self as frame_meta, FrameMeta, HeaderBytes};
 const MODEL_STREAM_QUEUE_FRAMES: usize = 4;
 const RAW10_FORMAT: u32 = 1;
 const RAW10_PIXEL: u32 = 32;
@@ -610,6 +611,98 @@ fn apply_paired_queue_budget(
 const MANUAL_CAMERA_STEP_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const PUPIL_CENTER_HEALTH: &str = "PUPIL_CENTER_HEALTH:";
 const FATAL_ROUGH_FOCUS: &str = "FATAL_ROUGH_FOCUS:";
+/// A forward-path model (not on the compat model list) without the camera
+/// frame metadata and gain ladder it requires. Stops the viewer: no fallback.
+const FATAL_FRAME_PATH: &str = "FATAL_FRAME_PATH:";
+/// The armed model set changed frame path; reconnect the fine stream.
+const FRAME_PATH_CHANGED: &str = "FRAME_PATH_CHANGED";
+
+/// Learned-weight files the stream worker loads for the current selection:
+/// MediaPipe, the SAM31 graph/tracker or the active Eye Student weights and
+/// manifest, and the limbus refiner when its experimental mode is on.
+fn armed_model_files(config: &Config, segmentation: SegmentationMode,
+    rough_center: RoughPupilCenterMode) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let Ok(paths) = native_mediapipe::RuntimePaths::discover() {
+        files.push(paths.model);
+    }
+    if sam31_target_for_modes(segmentation, rough_center).is_some() {
+        if segmentation == SegmentationMode::EyeStudent {
+            let student = sam31_outer::student::default_model_path();
+            files.push(sam31_outer::student::metadata_path(&student));
+            files.push(student);
+        } else {
+            files.extend(sam31_outer::sam31_model_files(&config.sam31_model));
+        }
+    }
+    if sam31_outer::limbus_refinement::mode() == sam31_outer::limbus_refinement::Mode::Experimental {
+        files.push(limbus_refiner::default_model_path());
+    }
+    files
+}
+
+/// Every model file the viewer can select this run, hashed in the background
+/// so a mid-stream selection change never waits on hashing.
+fn selectable_model_files(config: &Config) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let Ok(paths) = native_mediapipe::RuntimePaths::discover() {
+        files.push(paths.model);
+    }
+    files.extend(sam31_outer::sam31_model_files(&config.sam31_model));
+    files.push(sam31_outer::student::default_model_path());
+    for choice in sam31_outer::student::model_choices() {
+        files.push(sam31_outer::student::metadata_path(&choice.path));
+        files.push(choice.path.clone());
+    }
+    files.push(limbus_refiner::default_model_path());
+    files.retain(|path| path.is_file());
+    files
+}
+
+/// Read exactly one reply line without consuming the binary stream after it.
+fn read_stream_reply_line(stream: &mut TcpStream) -> Result<String, String> {
+    let mut line = Vec::new();
+    loop {
+        let mut byte = [0u8];
+        stream.read_exact(&mut byte).map_err(|error| format!("read camera reply: {error}"))?;
+        if byte[0] == b'\n' { break; }
+        line.push(byte[0]);
+        if line.len() > 512 { return Err("camera reply line exceeds 512 bytes".into()); }
+    }
+    String::from_utf8(line).map_err(|error| error.to_string())
+}
+
+/// Forward-path stream setup on an already leased data connection: opt into
+/// version-2 headers before the stream command. Compat streams send nothing.
+fn opt_into_frame_meta(stream: &mut TcpStream) -> Result<(), String> {
+    writeln!(stream, "{}", frame_meta::OPT_IN_COMMAND).map_err(|error| error.to_string())?;
+    let reply = read_stream_reply_line(stream)?;
+    if reply != frame_meta::OPT_IN_REPLY {
+        return Err(format!("{FATAL_FRAME_PATH}camera refused {}: {reply}", frame_meta::OPT_IN_COMMAND));
+    }
+    Ok(())
+}
+
+/// Open the fine eye stream on a leased data connection. Compat writes exactly
+/// the stream command line, as before frame metadata existed; forward opts in
+/// first and requires the camera's acknowledgement.
+fn send_stream_request(stream: &mut TcpStream, path: frame_meta::FramePath, request: &str) -> Result<(), String> {
+    if path == frame_meta::FramePath::Forward {
+        opt_into_frame_meta(stream)?;
+    }
+    writeln!(stream, "{request}").map_err(|error| error.to_string())
+}
+
+/// Forward-path checks before a stream opens: the camera must advertise frame
+/// metadata and the gain ladder, and the ladder is switched on for this lease.
+fn prepare_forward_camera(config: &Config, models: &[frame_meta::ModelIdentity]) -> Result<(), String> {
+    let caps = camera_line_command(&config.camera, frame_meta::CAPS_COMMAND);
+    frame_meta::require_forward_camera(&caps, models).map_err(|error| format!("{FATAL_FRAME_PATH}{error}"))?;
+    match vcm_command(&config.vcm, frame_meta::LADDER_COMMAND) {
+        Ok(reply) if reply == frame_meta::LADDER_REPLY => Ok(()),
+        other => Err(format!("{FATAL_FRAME_PATH}camera did not enable the gain ladder: {other:?}")),
+    }
+}
 const MAX_REJECTION_CAPTURES: usize = 64;
 const OUTER_IRIS_MAX_CONTRACTION_PER_SECOND: f64 = 0.20;
 const OUTER_IRIS_MAX_EXPANSION_PER_SECOND: f64 = 0.20;
@@ -2231,6 +2324,9 @@ struct FocusStatus {
 struct CameraMaintenanceRequest {
     exposure_step: Option<i32>,
     exposure_meter: u16,
+    /// Source key of the RAW packet whose p90 `exposure_meter` measured.
+    meter_sequence: u64,
+    meter_timestamp_ns: u64,
     poll: bool,
 }
 
@@ -26730,6 +26826,8 @@ struct PacketHeader {
     stride: usize,
     payload_bytes: usize,
     region: Option<RegionMetadata>,
+    /// Camera state from a version-2 header (`FRAME_META 1`), else `None`.
+    frame_meta: Option<FrameMeta>,
 }
 
 impl PacketHeader {
@@ -26748,7 +26846,7 @@ impl PacketHeader {
 }
 
 struct ReceivedPacket {
-    camera_header: [u8; HEADER_BYTES],
+    camera_header: HeaderBytes,
     header: PacketHeader,
     payload: Vec<u8>,
     arrived: Instant,
@@ -26920,12 +27018,14 @@ impl RawPacketReader {
         Self::start_with_frame_length(
             stream,
             Arc::new(AtomicU16::new(NOMINAL_FINE_FRAME_LENGTH_LINES)),
+            false,
         )
     }
 
     fn start_with_frame_length(
         mut stream: TcpStream,
         frame_length_lines: Arc<AtomicU16>,
+        frame_meta_expected: bool,
     ) -> Result<Self, String> {
         let shutdown = stream
             .try_clone()
@@ -26960,7 +27060,23 @@ impl RawPacketReader {
                         let _ = sender.try_send(Err(message));
                         return;
                     }
-                    let mut header = match parse_header(&header_bytes) {
+                    let announced = announced_header_bytes(&header_bytes);
+                    let mut extension = [0u8; frame_meta::META_BYTES];
+                    let parsed = parse_header(&header_bytes).and_then(|mut header| {
+                        check_header_version(&header, announced, frame_meta_expected)?;
+                        if announced == frame_meta::V2_HEADER_BYTES {
+                            read_region_bytes(&mut stream, &mut extension, &reader_transition)
+                                .map_err(|error| format!("{FATAL_RAW_CADENCE}camera frame metadata was incomplete: {error}"))?;
+                            attach_frame_meta(&mut header, &extension)?;
+                        }
+                        Ok(header)
+                    });
+                    let camera_header = if announced == frame_meta::V2_HEADER_BYTES {
+                        HeaderBytes::v2(header_bytes, extension)
+                    } else {
+                        HeaderBytes::v1(header_bytes)
+                    };
+                    let mut header = match parsed {
                         Ok(header) => header,
                         Err(error) => {
                             if let Ok(mut terminal) = reader_terminal.lock() {
@@ -27072,7 +27188,7 @@ impl RawPacketReader {
                         return;
                     }
                     let packet = ReceivedPacket {
-                        camera_header: header_bytes,
+                        camera_header,
                         header,
                         payload,
                         arrived,
@@ -27760,9 +27876,14 @@ impl Recorder {
             "source_sequence": header.sequence,
         })).unwrap_or(serde_json::Value::Null);
         let source_clock = clock.unwrap_or(&serde_json::Value::Null);
+        // Version-2 camera state, only for FRAME_META streams: version-1
+        // rows stay byte-identical.
+        let camera_meta = header.frame_meta
+            .map(|meta| format!(",\"camera_meta\":{}", meta.to_json()))
+            .unwrap_or_default();
         writeln!(
             self.jsonl,
-            "{{\"sequence\":{},\"timestamp_ns\":{},\"host_arrival_unix_ns\":{},\"eye_id\":{},\"label\":\"{}\",\"sensor_x\":{},\"sensor_y\":{},\"width\":{},\"height\":{},\"stride\":{},\"pixel_format\":\"RAW10_LE40_1X1\",\"stream\":\"{}\",\"offset\":{},\"length\":{},\"region\":{region},\"source_clock\":{source_clock}}}",
+            "{{\"sequence\":{},\"timestamp_ns\":{},\"host_arrival_unix_ns\":{},\"eye_id\":{},\"label\":\"{}\",\"sensor_x\":{},\"sensor_y\":{},\"width\":{},\"height\":{},\"stride\":{},\"pixel_format\":\"RAW10_LE40_1X1\",\"stream\":\"{}\",\"offset\":{},\"length\":{},\"region\":{region},\"source_clock\":{source_clock}{camera_meta}}}",
             header.sequence,
             header.timestamp_ns,
             host_arrival_unix_ns,
@@ -28023,9 +28144,15 @@ fn le64(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("u64"))
 }
 
+/// Parse the first 64 header bytes. Version 1 (64 bytes) and version 2
+/// (128 bytes, `FRAME_META 1`) share this prefix; for version 2 the caller
+/// reads the remaining 64 bytes and attaches them with `attach_frame_meta`.
+/// Telemetry stays version 1 on opted-in streams.
 fn parse_header(bytes: &[u8; HEADER_BYTES]) -> Result<PacketHeader, String> {
-    if le16(bytes, 4) != 1 || le16(bytes, 6) as usize != HEADER_BYTES {
-        return Err("invalid RAW stream packet header".to_string());
+    let header_bytes = frame_meta::header_bytes(bytes)
+        .map_err(|error| format!("invalid RAW stream packet header: {error}"))?;
+    if header_bytes != HEADER_BYTES && &bytes[0..4] == b"OTM1" {
+        return Err("telemetry packets must use the 64-byte version-1 header".to_string());
     }
     let width = le32(bytes, 40) as usize;
     let height = le32(bytes, 44) as usize;
@@ -28100,7 +28227,32 @@ fn parse_header(bytes: &[u8; HEADER_BYTES]) -> Result<PacketHeader, String> {
         stride,
         payload_bytes,
         region: None,
+        frame_meta: None,
     })
+}
+
+/// Total header bytes announced by a parsed prefix (64 or 128).
+fn announced_header_bytes(bytes: &[u8; HEADER_BYTES]) -> usize {
+    frame_meta::header_bytes(bytes).unwrap_or(HEADER_BYTES)
+}
+
+/// Decode bytes 0x40..0x80 of a version-2 header onto its parsed prefix.
+fn attach_frame_meta(header: &mut PacketHeader, extension: &[u8]) -> Result<(), String> {
+    header.frame_meta = Some(FrameMeta::parse(extension)
+        .map_err(|error| format!("invalid camera frame metadata: {error}"))?);
+    Ok(())
+}
+
+/// The stream's opt-in decides the header version: an opted-in stream must
+/// carry version-2 image/region headers, a compat stream only version 1.
+fn check_header_version(header: &PacketHeader, header_bytes: usize, frame_meta_expected: bool) -> Result<(), String> {
+    let v2 = header_bytes == frame_meta::V2_HEADER_BYTES;
+    match (header.kind, frame_meta_expected, v2) {
+        (PacketKind::Telemetry, _, false) => Ok(()),
+        (_, true, true) | (_, false, false) => Ok(()),
+        (_, true, false) => Err(format!("{FATAL_RAW_CADENCE}FRAME_META stream delivered a version-1 image packet")),
+        (_, false, true) => Err(format!("{FATAL_RAW_CADENCE}camera sent version-2 frame metadata without FRAME_META opt-in")),
+    }
 }
 
 fn parse_telemetry_payload(payload: &[u8]) -> Result<TelemetrySnapshot, String> {
@@ -32268,6 +32420,9 @@ fn receive(
     // pupil choices. Do not construct its client unless one of those two
     // independent selectors requests it. Driving remains self-contained
     // Rust/RAW10 unless SAM31 pupil-center mode is explicitly mixed with it.
+    // Model identities decide each stream's camera frame path; hash every
+    // selectable model off the packet path.
+    frame_meta::warm(selectable_model_files(&config));
     let mut parked_mask_client: Option<sam31_outer::Client> = None;
     let mut sam31_client =
         if sam31_target_for_modes(config.segmentation, config.rough_pupil_center).is_some() {
@@ -32657,6 +32812,18 @@ fn receive(
             let initial_region_mask = applied_region_mask;
             let initial_region_eyes = config.eyes;
             let initial_region_origin = config.origin;
+            let (stream_segmentation, stream_rough_center, stream_model_generation) = shared.lock()
+                .map(|state| (state.segmentation_mode, state.rough_pupil_center_mode, state.iris_segmentation_generation))
+                .map_err(|_| "viewer lock poisoned")?;
+            let stream_models = armed_model_files(&config, stream_segmentation, stream_rough_center);
+            let (stream_frame_path, stream_identities) = frame_meta::frame_path_for(&stream_models);
+            let mut stream_model_watch = (stream_model_generation, sam31_outer::limbus_refinement::revision());
+            eprintln!("camera frame path {}: {}", stream_frame_path.label(), stream_identities.iter()
+                .map(|identity| format!("{}={}", identity.path.display(), identity.listed.unwrap_or("UNLISTED")))
+                .collect::<Vec<_>>().join(" "));
+            if stream_frame_path == frame_meta::FramePath::Forward {
+                prepare_forward_camera(&config, &stream_identities)?;
+            }
             let address: SocketAddr = config
                 .camera
                 .parse()
@@ -32669,13 +32836,12 @@ fn receive(
             stream
                 .set_read_timeout(Some(Duration::from_secs(1)))
                 .map_err(|error| error.to_string())?;
-            if roi_tracker.live_region_transactions {
-                writeln!(stream, "STREAM_REGIONS 1 {region_session} 0 {initial_region_mask} {} {} {} {} {} {} 0 {} {} {}",
+            let stream_request = if roi_tracker.live_region_transactions {
+                format!("STREAM_REGIONS 1 {region_session} 0 {initial_region_mask} {} {} {} {} {} {} 0 {} {} {}",
                     config.eyes[0].0, config.eyes[0].1, config.eyes[1].0, config.eyes[1].1,
                     config.eye_size.0, config.eye_size.1, CONTEXT_EVERY, CONTEXT_WIDTH, CONTEXT_HEIGHT,
-                ).map_err(|error| error.to_string())?;
-            } else { writeln!(
-                stream,
+                )
+            } else { format!(
                 "STREAM_EYES 0 {} {} {} {} {} {} 0 {} {} {}",
                 config.eyes[0].0,
                 config.eyes[0].1,
@@ -32686,8 +32852,8 @@ fn receive(
                 CONTEXT_EVERY,
                 CONTEXT_WIDTH,
                 CONTEXT_HEIGHT,
-            )
-            .map_err(|error| error.to_string())?; }
+            ) };
+            send_stream_request(&mut stream, stream_frame_path, &stream_request)?;
             // A new camera stream is a new temporal authority even when the
             // UI settings happen to be unchanged. Sequence numbers and the
             // receiver's surface/sign state must not bridge that boundary.
@@ -32737,6 +32903,7 @@ fn receive(
             let packet_reader = RawPacketReader::start_with_frame_length(
                 stream,
                 Arc::clone(&cadence_frame_length),
+                stream_frame_path == frame_meta::FramePath::Forward,
             )?;
             let recording_stream_epoch = recording_trace.start_stream();
             let started = Instant::now();
@@ -32755,6 +32922,20 @@ fn receive(
                     || mediapipe_task.is_some() || !config.model_streams.is_empty();
                 if tracking_demand::idle_due(&shared, busy, &mut idle_since) {
                     return Err("THRONE_IDLE_HANDOFF".into());
+                }
+                // A G/model/refiner change can arm a model on the other frame
+                // path. Hashes are warmed in the background; reconnect once known.
+                let model_watch = (shared.lock().map(|state| state.iris_segmentation_generation).unwrap_or(stream_model_watch.0),
+                    sam31_outer::limbus_refinement::revision());
+                if model_watch != stream_model_watch {
+                    let (segmentation, rough_center) = shared.lock()
+                        .map(|state| (state.segmentation_mode, state.rough_pupil_center_mode))
+                        .unwrap_or((stream_segmentation, stream_rough_center));
+                    match frame_meta::frame_path_if_cached(&armed_model_files(&config, segmentation, rough_center)) {
+                        Some(path) if path != stream_frame_path => return Err(FRAME_PATH_CHANGED.into()),
+                        Some(_) => stream_model_watch = model_watch,
+                        None => {}
+                    }
                 }
                 let follow_paused = shared.lock().map(|state| state.region_follow_paused).unwrap_or(true);
                 roi_tracker.readmission_enabled_mask = if shared.lock().is_ok_and(|state| state.second_roi_enabled) { 3 } else { 1 };
@@ -33450,7 +33631,9 @@ fn receive(
                         host_received_unix_ns: host_arrival_unix_ns,
                         region_session: header.region.map(|r| r.session),
                         region_generation: header.region.map(|r| r.generation),
-                        camera_header, payload: Arc::clone(&payload),
+                        // The model thumbnail envelope is defined for 64-byte
+                        // camera headers; frame metadata stays in frames.jsonl.
+                        camera_header: camera_header.v1_view(), payload: Arc::clone(&payload),
                     });
                     native.validate()?;
                     recording_trace.thumbnail(Arc::clone(&native));
@@ -33947,7 +34130,15 @@ fn receive(
                                     state.exposure_actual=exposure;state.exposure_frame_length=frame_length;
                                 }
                                 if let Some(lines)=frame_length {cadence_frame_length.store(lines,Ordering::Relaxed);}
-                                if result.request.exposure_step.is_some() {eprintln!("RAW auto exposure p90={}: {response}",result.request.exposure_meter);}
+                                if let Some(step)=result.request.exposure_step {
+                                    eprintln!("RAW auto exposure p90={} meter_sequence={} meter_timestamp_ns={}: {response}",
+                                        result.request.exposure_meter,result.request.meter_sequence,result.request.meter_timestamp_ns);
+                                    recording_trace.exposure_step(serde_json::json!({"step_lines":step,
+                                        "meter_p90_raw10":result.request.exposure_meter,
+                                        "meter_sequence":result.request.meter_sequence.to_string(),
+                                        "meter_timestamp_ns":result.request.meter_timestamp_ns.to_string(),
+                                        "reply":response}));
+                                }
                             }
                             Err(error)=>eprintln!("RAW background exposure failed: {error}"),
                         }
@@ -34120,7 +34311,8 @@ fn receive(
                     } else {None};
                     let poll=autofocus.is_none() && last_focus_status.elapsed()>=Duration::from_millis(500);
                     if exposure_step.is_some() || poll {
-                        if camera_maintenance.submit(CameraMaintenanceRequest {exposure_step,exposure_meter,poll})? {
+                        if camera_maintenance.submit(CameraMaintenanceRequest {exposure_step,exposure_meter,
+                            meter_sequence:header.sequence,meter_timestamp_ns:header.timestamp_ns,poll})? {
                             if poll {last_focus_status=Instant::now();}
                             if auto_due {last_auto_exposure=Instant::now();}
                         }
@@ -34638,6 +34830,7 @@ fn receive(
                             height: header.height,
                             registration_anchor: border_focus.focus_center,
                             pupil_component_seed: None,
+                            camera_state: header.frame_meta.map(|meta| meta.camera_state()),
                             pixels: Arc::clone(&raw),
                         }));
                         while history.len() > sam31_outer::HISTORY_FRAMES {
@@ -38491,6 +38684,10 @@ fn receive(
         if let Err(error) = result {
             if error == "THRONE_IDLE_HANDOFF" { break; }
             if error == "SAM_OBJECT_INSPECTION" { continue; }
+            if error == FRAME_PATH_CHANGED {
+                eprintln!("armed model set changed camera frame path; reconnecting the fine stream");
+                continue;
+            }
             if error == MANUAL_ROI_UPDATE {
                 let action = shared
                     .lock()
@@ -39174,7 +39371,9 @@ fn receive(
                     );
                 }
             }
-            if error.starts_with(FATAL_RAW_CADENCE) || error.starts_with(FATAL_ROUGH_FOCUS) {
+            if error.starts_with(FATAL_RAW_CADENCE) || error.starts_with(FATAL_ROUGH_FOCUS)
+                || error.starts_with(FATAL_FRAME_PATH) {
+                eprintln!("{error}");
                 if let Ok(mut state) = shared.lock() {
                     state.reacquire_status = Some(error.clone());
                 }
@@ -47045,7 +47244,7 @@ mod tests {
             let _=entered.send(());let _=gate.recv();
             CameraMaintenanceResult {request,exposure:Some(Err("simulated read timeout".into())),focus:None}
         }).unwrap();
-        let request=CameraMaintenanceRequest {exposure_step:Some(64),exposure_meter:500,poll:true};
+        let request=CameraMaintenanceRequest {exposure_step:Some(64),exposure_meter:500,meter_sequence:9,meter_timestamp_ns:90,poll:true};
         assert!(worker.submit(request).unwrap());started.recv_timeout(Duration::from_secs(1)).unwrap();
         for _ in 0..100 {
             assert!(worker.take().unwrap().is_none());
@@ -49012,6 +49211,150 @@ mod tests {
         put32(&mut bytes, 56, RAW10_PIXEL);
         put32(&mut bytes, 60, 1);
         bytes
+    }
+
+    fn raw_eye_packet_v2(sequence: u64, eye_id: u32, meta: FrameMeta) -> Vec<u8> {
+        let v1 = raw_eye_packet(sequence, eye_id);
+        let mut bytes = v1[..HEADER_BYTES].to_vec();
+        put16(&mut bytes, 4, 2);
+        put16(&mut bytes, 6, frame_meta::V2_HEADER_BYTES as u16);
+        bytes.extend_from_slice(&meta.encode());
+        bytes.extend_from_slice(&v1[HEADER_BYTES..]);
+        bytes
+    }
+
+    fn test_frame_meta(sequence: u64) -> FrameMeta {
+        FrameMeta {
+            flags: frame_meta::flags::ANALOGUE_GAIN_FROM_SENSOR | frame_meta::flags::BLACK_LEVEL_FROM_SENSOR
+                | frame_meta::flags::FRAME_COUNTER_FROM_HARDWARE | frame_meta::flags::LADDER_ACTIVE,
+            exposure_change_counter: 3, exposure_lines: 1400, frame_length_lines: 1401,
+            analogue_gain_code: 960, digital_gain_code: 256, line_time_ns: 33_700,
+            sensor_frame_counter: sequence as u32 + 100, exposure_start_ns: 1_765_000_000_000_000_000 + sequence * 1_000_000,
+            focus_readback: 500, focus_target: 500, focus_change_counter: 0x8000_0002,
+            black_level: 64, cfa_phase: 0x0000, region_generation: 0, readout_mode: 0x0101,
+            correction_state: 0, ladder_equivalent_lines: 650,
+        }
+    }
+
+    fn loopback_reader(frames: Vec<Vec<u8>>, frame_meta_expected: bool) -> (RawPacketReader, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let writer = thread::spawn(move || {
+            for frame in frames { server.write_all(&frame).unwrap(); }
+            thread::sleep(Duration::from_millis(300));
+        });
+        let reader = RawPacketReader::start_with_frame_length(client,
+            Arc::new(AtomicU16::new(NOMINAL_FINE_FRAME_LENGTH_LINES)), frame_meta_expected).unwrap();
+        (reader, writer)
+    }
+
+    #[test]
+    fn v1_stream_packets_are_parsed_and_stored_unchanged() {
+        let packet = raw_eye_packet(5, 1);
+        let (reader, writer) = loopback_reader(vec![packet.clone()], false);
+        let stop = AtomicBool::new(false);
+        let received = reader.receive(&stop).unwrap().unwrap();
+        assert_eq!(received.camera_header.as_slice(), &packet[..HEADER_BYTES]);
+        assert_eq!(received.header.frame_meta, None);
+        assert_eq!(received.payload, packet[HEADER_BYTES..]);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn v2_stream_packets_decode_every_frame_meta_field() {
+        let meta = test_frame_meta(7);
+        let packet = raw_eye_packet_v2(7, 2, meta);
+        let (reader, writer) = loopback_reader(vec![packet.clone()], true);
+        let stop = AtomicBool::new(false);
+        let received = reader.receive(&stop).unwrap().unwrap();
+        assert_eq!(received.header.frame_meta, Some(meta));
+        assert_eq!(received.header.sequence, 7);
+        assert_eq!(received.header.kind, PacketKind::Eye(2));
+        assert_eq!(received.camera_header.as_slice(), &packet[..frame_meta::V2_HEADER_BYTES]);
+        assert_eq!(received.payload, packet[frame_meta::V2_HEADER_BYTES..]);
+        let v1_view = received.camera_header.v1_view();
+        assert_eq!(v1_view, raw_eye_packet(7, 2)[..HEADER_BYTES]);
+        let state = received.header.frame_meta.unwrap().camera_state();
+        assert_eq!((state.analogue_gain_code, state.exposure_lines, state.black_level), (960, 1400, 64));
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn frame_meta_opt_in_and_header_version_must_agree() {
+        let stop = AtomicBool::new(false);
+        let (reader, writer) = loopback_reader(vec![raw_eye_packet(1, 1)], true);
+        assert!(reader.receive(&stop).err().unwrap().contains("version-1 image packet"));
+        writer.join().unwrap();
+        let (reader, writer) = loopback_reader(vec![raw_eye_packet_v2(1, 1, test_frame_meta(1))], false);
+        assert!(reader.receive(&stop).err().unwrap().contains("without FRAME_META opt-in"));
+        writer.join().unwrap();
+        // Telemetry is never version 2.
+        let mut telemetry = [0u8; HEADER_BYTES];
+        telemetry[..4].copy_from_slice(b"OTM1");
+        put16(&mut telemetry, 4, 2);
+        put16(&mut telemetry, 6, 128);
+        assert!(parse_header(&telemetry).is_err());
+    }
+
+    fn stream_request_bytes(path: frame_meta::FramePath, camera_reply: &'static [u8]) -> (Result<(), String>, Vec<u8>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let camera = thread::spawn(move || {
+            server.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
+            let mut received = Vec::new();
+            let mut byte = [0u8];
+            let mut replied = false;
+            while server.read_exact(&mut byte).is_ok() {
+                received.push(byte[0]);
+                if !replied && received.ends_with(b"FRAME_META 1\n") {
+                    server.write_all(camera_reply).unwrap();
+                    replied = true;
+                }
+            }
+            received
+        });
+        let result = send_stream_request(&mut client, path, "STREAM_EYES 0 1 2 3 4 5 6 0 1 2 3");
+        drop(client);
+        (result, camera.join().unwrap())
+    }
+
+    #[test]
+    fn listed_models_send_today_stream_bytes_and_unlisted_models_opt_in() {
+        let (result, bytes) = stream_request_bytes(frame_meta::FramePath::Compat, b"");
+        result.unwrap();
+        assert_eq!(bytes, b"STREAM_EYES 0 1 2 3 4 5 6 0 1 2 3\n");
+        let (result, bytes) = stream_request_bytes(frame_meta::FramePath::Forward, b"OK FRAME_META 1\n");
+        result.unwrap();
+        assert_eq!(bytes, b"FRAME_META 1\nSTREAM_EYES 0 1 2 3 4 5 6 0 1 2 3\n");
+        // An old camera dispatches FRAME_META as an unknown command.
+        let (result, bytes) = stream_request_bytes(frame_meta::FramePath::Forward, b"ERR unknown command\n");
+        assert!(result.unwrap_err().starts_with(FATAL_FRAME_PATH));
+        assert_eq!(bytes, b"FRAME_META 1\n");
+    }
+
+    #[test]
+    fn today_models_are_listed_and_a_stand_in_model_needs_a_v2_camera() {
+        // Every model file present today (when the data link is mounted) is
+        // listed, so the default selections keep the compat path.
+        for path in ["data/models/mediapipe/face_landmarker.task", "data/models/eye_student_raw_v5.ot",
+            "data/models/eye_student_raw_v5.json"] {
+            let path = PathBuf::from(path);
+            if path.is_file() {
+                assert_eq!(frame_meta::frame_path_for(&[path]).0, frame_meta::FramePath::Compat);
+            }
+        }
+        let stand_in = std::env::temp_dir().join(format!("buttercup-stand-in-{}.ot", std::process::id()));
+        fs::write(&stand_in, b"stand-in weights").unwrap();
+        let (path, identities) = frame_meta::frame_path_for(&[stand_in.clone()]);
+        assert_eq!(path, frame_meta::FramePath::Forward);
+        let old_camera = Err("camera FRAME_META_CAPS: ERR current control lease required".to_string());
+        let refusal = frame_meta::require_forward_camera(&old_camera, &identities).unwrap_err();
+        assert!(refusal.contains("model refused") && refusal.contains("compat model list"));
+        assert!(frame_meta::require_forward_camera(&Ok(frame_meta::CAPS_REPLY.into()), &identities).is_ok());
+        fs::remove_file(stand_in).unwrap();
     }
 
     #[test]
@@ -52285,7 +52628,7 @@ mod tests {
             sensor_x: 100, sensor_y: 200, width: 400, height: 280, stride: 500,
             payload_bytes: 140_000,
             region: Some(RegionMetadata {session: 7, generation: 3, active_mask: 3,
-                eyes: [(100,200),(600,200)], eye_size: (400,280), discarded: 0, band_y: 0}) }
+                eyes: [(100,200),(600,200)], eye_size: (400,280), discarded: 0, band_y: 0}), frame_meta: None }
     }
 
     #[test]
@@ -53235,7 +53578,7 @@ mod tests {
             VecDeque::from([Arc::new(sam31_outer::RawFrame {
                 eye_index: index, sequence: source.sequence, timestamp_ns: source.timestamp_ns,
                 sensor_x: source.sensor_x, sensor_y: source.sensor_y, width: source.width, height: source.height,
-                registration_anchor: None, pupil_component_seed: None, pixels: Arc::new(vec![512; 80 * 60]),
+                registration_anchor: None, pupil_component_seed: None, camera_state: None, pixels: Arc::new(vec![512; 80 * 60]),
             })])
         });
         let mut proposals: [Option<Arc<sam31_outer::ProposalMasks>>; 2] = std::array::from_fn(|index| Some(Arc::new(sam31_outer::ProposalMasks {
@@ -56036,7 +56379,7 @@ mod tests {
         let histories: [VecDeque<_>;2]=std::array::from_fn(|eye|VecDeque::from([Arc::new(sam31_outer::RawFrame {
             eye_index:eye,sequence:10+eye as u64*100,timestamp_ns:500,
             sensor_x:0,sensor_y:0,width:12,height:8,pixels:Arc::new(vec![0;96]),
-            registration_anchor:None,pupil_component_seed:None,
+            registration_anchor:None,pupil_component_seed:None,camera_state:None,
         })]));
         let hub=recording_trace::Hub::default();
         for eye in 0..2 {
@@ -70931,6 +71274,7 @@ mod tests {
             stride: 5,
             payload_bytes: 5,
             region: None,
+            frame_meta: None,
         };
         let before = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -71129,7 +71473,7 @@ mod tests {
             let header=PacketHeader {kind:PacketKind::Eye(u("eye_id") as u32),sequence:u("sequence"),
                 timestamp_ns:u("timestamp_ns"),sensor_x:u("sensor_x") as u32,sensor_y:u("sensor_y") as u32,
                 width:u("width") as usize,height:u("height") as usize,stride:u("stride") as usize,
-                payload_bytes:packed.len(),region:None};
+                payload_bytes:packed.len(),region:None,frame_meta:None};
             let clock=meta.get("source_clock");
             let start=Instant::now();recorder.record(&header,&packed,clock).unwrap();
             let write_ms=start.elapsed().as_secs_f64()*1000.0;

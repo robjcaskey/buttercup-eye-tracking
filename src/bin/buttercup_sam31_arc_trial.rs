@@ -2355,7 +2355,7 @@ mod enabled {
                 width,
                 height,
                 registration_anchor: None,
-                pupil_component_seed: None,
+                pupil_component_seed: None, camera_state: None,
                 pixels: Arc::new(pixels),
             }),
         })
@@ -2485,7 +2485,7 @@ mod enabled {
                     width,
                     height,
                     registration_anchor: None,
-                    pupil_component_seed: None,
+                    pupil_component_seed: None, camera_state: None,
                     pixels: Arc::new(pixels),
                 }),
             });
