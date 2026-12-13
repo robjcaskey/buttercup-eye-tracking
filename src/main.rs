@@ -4,6 +4,8 @@ use softbuffer::{Context, Surface};
 mod binocular_coordinator;
 mod checkerboard_calibration;
 mod calibration_acquisition;
+mod calibration_store;
+mod runtime_paths;
 mod conic_solver;
 mod display_pose_wireframe;
 mod monitor_location;
@@ -13,6 +15,7 @@ mod wleyes;
 mod gaze_cursor;
 mod presence_protocol;
 mod camera_cooperation;
+mod tracking_demand;
 mod gaze_focus;
 mod gaze_accuracy;
 mod eye_scene_model;
@@ -29,7 +32,7 @@ mod pivot_region_scheduler;
 mod pupil_clock_supervision;
 mod raw10;
 mod raw_preview;
-use raw_preview::{percentile_range, quad_luma_preview, raw10_luma_preview, raw10_color_preview, color_preview, DisplayColorBalance};
+use raw_preview::{percentile_range, quad_luma_preview, raw10_luma_preview, raw10_abyss_preview, raw10_color_preview, color_preview, DisplayColorBalance};
 mod raw_eye_model_protocol;
 mod recording_trace;
 mod raw_iris_focus;
@@ -146,8 +149,9 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::raw_window_handle::{DisplayHandle, HasDisplayHandle};
+use winit::event_loop::OwnedDisplayHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
 const HEADER_BYTES: usize = 64;
@@ -2053,7 +2057,7 @@ fn provisional_focus_from_uncropped_receipt(
 fn load_uncropped_focus_verification(
     address: &str,
 ) -> Result<Option<ProvisionalFocusVerification>, String> {
-    let text = match fs::read_to_string(UNCROPPED_ROUGH_FOCUS_RECEIPT) {
+    let text = match fs::read_to_string(runtime_paths::resolve(UNCROPPED_ROUGH_FOCUS_RECEIPT)) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("read uncropped rough-focus receipt: {error}")),
@@ -2090,7 +2094,7 @@ fn rollback_unverified_provisional_focus(
         state.focus_settled = Some(false);
         state.eye_identity_present = [false; 2];
     }
-    let _ = fs::remove_file(UNCROPPED_ROUGH_FOCUS_RECEIPT);
+    let _ = fs::remove_file(runtime_paths::resolve(UNCROPPED_ROUGH_FOCUS_RECEIPT));
     eprintln!(
         "RAW provisional focus candidate={} {}; restored proven anchor={}: {response}",
         verification.candidate_position,
@@ -5090,6 +5094,7 @@ struct EyeFrame {
     quad_luma: Arc<Vec<u32>>,
     raw_luma: Arc<Vec<u32>>,
     canny: Arc<Vec<u32>>,
+    abyss: Arc<Vec<u32>>,
     specular_map: Arc<Vec<u32>>,
     cross_polarized: Arc<Vec<u32>>,
     diffuse: Arc<Vec<u32>>,
@@ -5773,6 +5778,7 @@ fn eye_presence_stack_text_rows(
 
 #[derive(Default)]
 struct SharedState {
+    tracking_demand: tracking_demand::Demand,
     recording_trace: recording_trace::Hub,
     mouse_output: mouse_output::Controller,
     gaze_focus: gaze_focus::Controller,
@@ -6151,6 +6157,15 @@ fn set_segmentation_mode(
 /// The keyboard and the always-visible detector selector share one transition.
 fn cycle_segmentation_mode(state: &mut SharedState, source: &str) {
     let previous=state.segmentation_mode;
+    // The Eye Student mode steps through every selectable student model (same
+    // mode and options, different weights) before the cycle moves on.
+    if previous==SegmentationMode::EyeStudent && sam31_outer::student::advance_model() {
+        bump_iris_segmentation_generation(state);
+        state.segmentation_status=format!("IRIS {} + CENTER {} WARMING ({source})",
+            previous.display_label().to_ascii_uppercase(),state.rough_pupil_center_mode.short_label());
+        eprintln!("segmentation student model cycled to {} by {source}",sam31_outer::student::configured_display_name());
+        return;
+    }
     let mode=previous.cycled_compatible(state.rough_pupil_center_mode);
     if mode==previous {
         eprintln!("segmentation method held at {}; rough-center={} permits no other method (Y changes center)",
@@ -8009,6 +8024,9 @@ fn handle_control_command(command: &str, shared: &Arc<Mutex<SharedState>>) -> St
                 Err(e)=>control_error(e),
             }
         }
+        [tracking, action] if tracking.eq_ignore_ascii_case("TRACKING") => {
+            tracking_demand::command(&mut state, action).to_string()
+        }
         [view, status] if view.eq_ignore_ascii_case("VIEW") && status.eq_ignore_ascii_case("STATUS") => {
             serde_json::json!({"ok":true,"ui":state.ui_snapshot}).to_string()
         }
@@ -8849,7 +8867,9 @@ fn start_control_server(
                         let _ = writeln!(stream, "{response}");
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
+                        use std::os::fd::AsRawFd;
+                        let mut fd=libc::pollfd {fd:listener.as_raw_fd(),events:libc::POLLIN,revents:0};
+                        unsafe {libc::poll(&mut fd,1,250); }
                     }
                     Err(error) => {
                         eprintln!("RAW eye control accept failed: {error}");
@@ -8881,6 +8901,7 @@ enum ViewMode {
     QuadLuma,
     RawLuma,
     Canny,
+    Abyss,
 }
 
 impl Default for ViewMode {
@@ -8898,7 +8919,7 @@ impl ViewMode {
 }
 
 impl ViewMode {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::QuadColor,
         Self::RawColor,
         Self::BlueFilter,
@@ -8912,6 +8933,7 @@ impl ViewMode {
         Self::QuadLuma,
         Self::RawLuma,
         Self::Canny,
+        Self::Abyss,
     ];
 
     fn cycled(self) -> Self {
@@ -9459,7 +9481,7 @@ fn fine_visual_odometry_limbus_scale_prediction(
 
 struct ScreenWindow {
     window: Arc<Window>,
-    surface: Surface<DisplayHandle<'static>, Arc<Window>>,
+    surface: Surface<OwnedDisplayHandle, Arc<Window>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -10671,6 +10693,8 @@ impl VirtualMouseMode {
 }
 
 struct App {
+    background_tracking: bool,
+    calibration_store: calibration_store::Store,
     wleyes_window: Option<wleyes::ArgbWindow>,
     gaze_cursor_window: Option<gaze_cursor::CursorWindow>,
     recording_metadata: recording_trace::scene::HostMetadata,
@@ -10678,7 +10702,7 @@ struct App {
     ui: viewer_ui::Workspace,
     /// Last layout written to viewer-workspace.json (saved only on change).
     saved_workspace: Option<serde_json::Value>,
-    context: Context<DisplayHandle<'static>>,
+    context: Context<OwnedDisplayHandle>,
     window_state: Option<ScreenWindow>,
     shared: Arc<Mutex<SharedState>>,
     eyes: [Option<EyeFrame>; 2],
@@ -10801,30 +10825,30 @@ impl CalibratedDisplay {
             gaze_authority_generation:value["training_authority_generation"].as_u64().unwrap_or(0),
             sign_epoch:value["training_sign_epoch"].as_u64().unwrap_or(0)})
     }
-    fn load(path:&Path)->Option<Self> {
-        let result=(||->Result<Self,String>{
-            let bytes=fs::read(path).map_err(|e|e.to_string())?;
-            let value=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
-            Self::from_json(&value)
-        })();
-        match result {
-            Ok(value)=>{eprintln!("GAZE CALIBRATION RELOADED {}; M replaces it",path.display());Some(value)},
-            Err(error)=>{if path.exists(){eprintln!("GAZE CALIBRATION READ FAILED: {error}");}None}
-        }
+    // Explicit offline/development paths retain the historical file format.
+    fn load(path: &Path) -> Option<Self> {
+        let result = fs::read(path).map_err(|e|e.to_string())
+            .and_then(|bytes|serde_json::from_slice(&bytes).map_err(|e|e.to_string()))
+            .and_then(|value|Self::from_json(&value));
+        match result { Ok(value) => Some(value), Err(error) => {
+            if path.exists() { eprintln!("GAZE CALIBRATION READ FAILED: {error}"); } None
+        }}
     }
-    fn save(self,path:&Path)->Result<(),String> {monitor_location::write_json_atomic(path,&self.json())}
-
+    fn save(self, path: &Path) -> Result<(), String> { monitor_location::write_json_atomic(path,&self.json()) }
     fn save_accepted(self, path: &Path, recording: Option<&Path>) -> Result<(), String> {
+        self.save_scoped(&calibration_store::Store::Legacy(path.into()),recording)
+    }
+    fn save_scoped(self, store: &calibration_store::Store, recording: Option<&Path>) -> Result<(), String> {
         // Keep a loadable fit beside its RAW session as well as the startup
         // default. A later successful calibration must not erase this result.
         let archived = recording.map(|raw| {
             let archive = raw.with_extension("gaze-calibration.json");
-            let mut document = self.json();
+            let mut document = store.document(&self.json());
             document["raw_bundle"] = serde_json::json!(raw);
             monitor_location::write_json_atomic(&archive, &document)
                 .map_err(|error| format!("{}: {error}", archive.display()))
         }).unwrap_or(Ok(()));
-        let saved = self.save(path);
+        let saved = store.save(&self.json());
         saved.and(archived)
     }
 
@@ -16246,7 +16270,8 @@ struct TemporalCannyGeometryWorker {
     work: Arc<(Mutex<Option<TemporalCannyGeometryWorkItem>>, Condvar)>,
     results: Receiver<TemporalCannyGeometryResult>,
     dropped_work: u64,
-    _thread: thread::JoinHandle<()>,
+    worker_stop: Arc<AtomicBool>,
+    _thread: Option<thread::JoinHandle<()>>,
 }
 
 impl TemporalCannyGeometryWorker {
@@ -16260,6 +16285,8 @@ impl TemporalCannyGeometryWorker {
         ));
         let worker_work = Arc::clone(&work);
         let (completed, results) = sync_channel::<TemporalCannyGeometryResult>(Self::RESULT_QUEUE);
+        let worker_stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&worker_stop);
         let worker = thread::Builder::new()
             .name(format!("temporal-canny-geometry-eye-{eye_index}"))
             .spawn(move || loop {
@@ -16267,11 +16294,12 @@ impl TemporalCannyGeometryWorker {
                 let mut guard = pending
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                while guard.is_none() {
+                while guard.is_none() && !stop.load(Ordering::Acquire) {
                     guard = ready
                         .wait(guard)
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
+                if stop.load(Ordering::Acquire) { return; }
                 let item = guard.take().expect("temporal Canny mailbox signaled");
                 drop(guard);
                 let started = Instant::now();
@@ -16299,7 +16327,8 @@ impl TemporalCannyGeometryWorker {
             work,
             results,
             dropped_work: 0,
-            _thread: worker,
+            worker_stop,
+            _thread: Some(worker),
         })
     }
 
@@ -26451,7 +26480,8 @@ struct DrivingSegmentationWorker {
     pending_scale_prediction: Option<raw_iris_focus::FrontoParallelLimbusScalePrediction>,
     pending_scale_session: Option<u64>,
     dropped_work: u64,
-    _thread: thread::JoinHandle<()>,
+    worker_stop: Arc<AtomicBool>,
+    _thread: Option<thread::JoinHandle<()>>,
 }
 
 impl DrivingSegmentationWorker {
@@ -26462,11 +26492,14 @@ impl DrivingSegmentationWorker {
     fn start(eye_index: usize, mut tracker: DrivingSegmentationTracker) -> Result<Self, String> {
         let (work, incoming) = sync_channel::<DrivingWorkItem>(Self::WORK_QUEUE);
         let (completed, results) = sync_channel::<DrivingWorkResult>(Self::RESULT_QUEUE);
+        let worker_stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&worker_stop);
         let worker = thread::Builder::new()
             .name(format!("driving-native-eye-{eye_index}"))
             .spawn(move || {
                 let mut active_mode_session = None;
                 while let Ok(mut item) = incoming.recv() {
+                    if stop.load(Ordering::Acquire) { break; }
                     // Latest frame wins. This is intentionally a zero-copy
                     // Arc replacement: dropped work only releases a reference
                     // to the old RAW allocation.
@@ -26562,7 +26595,8 @@ impl DrivingSegmentationWorker {
             pending_scale_prediction: None,
             pending_scale_session: None,
             dropped_work: 0,
-            _thread: worker,
+            worker_stop,
+            _thread: Some(worker),
         })
     }
 
@@ -27284,10 +27318,10 @@ fn publish_host_telemetry(telemetry: &mut HostTelemetry, shared: &Arc<Mutex<Shar
         None
     };
     let json = telemetry_json(camera.as_ref(), &snapshot);
-    if fs::write("/tmp/buttercup-raw-eye-telemetry.json.new", json).is_ok() {
+    if fs::write(runtime_paths::resolve("/tmp/buttercup-raw-eye-telemetry.json.new"), json).is_ok() {
         let _ = fs::rename(
-            "/tmp/buttercup-raw-eye-telemetry.json.new",
-            "/tmp/buttercup-raw-eye-telemetry.json",
+            runtime_paths::resolve("/tmp/buttercup-raw-eye-telemetry.json.new"),
+            runtime_paths::resolve("/tmp/buttercup-raw-eye-telemetry.json"),
         );
     }
 }
@@ -28614,6 +28648,7 @@ fn annotated_view_mode(value: &str) -> Option<ViewMode> {
         "QUAD_LUMA" => Some(ViewMode::QuadLuma),
         "RAW_LUMA" => Some(ViewMode::RawLuma),
         "CANNY" => Some(ViewMode::Canny),
+        "ABYSS" => Some(ViewMode::Abyss),
         _ => None,
     }
 }
@@ -28633,6 +28668,7 @@ fn annotated_view_mode_name(mode: ViewMode) -> &'static str {
         ViewMode::QuadLuma => "quad-luma",
         ViewMode::RawLuma => "raw-luma",
         ViewMode::Canny => "canny",
+        ViewMode::Abyss => "abyss-pupil",
     }
 }
 
@@ -28716,7 +28752,7 @@ fn rejection_capture_directory() -> Result<PathBuf, String> {
         .duration_since(UNIX_EPOCH)
         .map_err(|error| format!("rejection capture clock: {error}"))?
         .as_millis();
-    let path = PathBuf::from(format!(
+    let path = runtime_paths::resolve(&format!(
         "/tmp/buttercup-eye-rejections-{}-{timestamp_ms}",
         std::process::id()
     ));
@@ -31400,14 +31436,14 @@ fn tracking_roi_centers(document: &TrackingRoiDocument) -> [(u32, u32); 2] {
 }
 
 fn tracking_config(current: &Config) -> Result<Config, String> {
-    let text = fs::read_to_string("/tmp/buttercup-latest-eye-rois.json")
+    let text = fs::read_to_string(runtime_paths::resolve("/tmp/buttercup-latest-eye-rois.json"))
         .map_err(|error| format!("read MediaPipe ROI document: {error}"))?;
     let document = parse_tracking_roi_document(&text)?;
     let centers = tracking_roi_centers(&document);
     tracking_config_from_sensor_centers(
         current,
         centers,
-        PathBuf::from("/tmp/buttercup-latest-tracking.ppm"),
+        runtime_paths::resolve("/tmp/buttercup-latest-tracking.ppm"),
         "MediaPipe ROI document",
     )
 }
@@ -31821,16 +31857,16 @@ fn publish_linear_gray16_snapshot(
     for sample in samples {
         payload.extend_from_slice(&sample.to_le_bytes());
     }
-    let payload_path = Path::new(LINEAR_SNAPSHOT_GRAY16);
+    let payload_path = &runtime_paths::resolve(LINEAR_SNAPSHOT_GRAY16);
     let payload_temporary = payload_path.with_extension("gray16le.new");
     fs::write(&payload_temporary, payload)
         .and_then(|()| fs::rename(&payload_temporary, payload_path))
         .map_err(|error| format!("publish linear GRAY16 payload: {error}"))?;
     let metadata = format!(
         "{{\n  \"schema\": \"buttercup-linear-sensor-thumbnail-v1\",\n  \"sample_format\": \"gray16le-linear-raw-average\",\n  \"sample_max\": 1023,\n  \"sensor_x\": 0,\n  \"sensor_y\": 0,\n  \"width\": {width},\n  \"height\": {height},\n  \"sequence\": {sequence},\n  \"timestamp_ns\": {timestamp_ns},\n  \"payload\": {}\n}}\n",
-        json_string(LINEAR_SNAPSHOT_GRAY16),
+        json_string(&runtime_paths::resolve(LINEAR_SNAPSHOT_GRAY16).to_string_lossy()),
     );
-    let metadata_path = Path::new(LINEAR_SNAPSHOT_METADATA);
+    let metadata_path = &runtime_paths::resolve(LINEAR_SNAPSHOT_METADATA);
     let metadata_temporary = metadata_path.with_extension("json.new");
     fs::write(&metadata_temporary, metadata)
         .and_then(|()| fs::rename(&metadata_temporary, metadata_path))
@@ -31925,7 +31961,7 @@ fn capture_global_presentation(config: &Config, publishers: &[RawModelPublisher]
         info.sequence,
         info.timestamp_ns,
     )?;
-    let path = PathBuf::from(GLOBAL_PRESENTATION_PPM);
+    let path = runtime_paths::resolve(GLOBAL_PRESENTATION_PPM);
     export_eye_ppm(&path, &presentation, width, height)?;
     eprintln!(
         "captured full-sensor {} {}x{} and decoded its presentation on the host",
@@ -32010,7 +32046,7 @@ fn native_mediapipe_tracking_config(
         "model": runtime.model.file_name().and_then(|name| name.to_str()),
         "rois": rois,
     });
-    let path = Path::new("/tmp/buttercup-latest-eye-rois.json");
+    let path = &runtime_paths::resolve("/tmp/buttercup-latest-eye-rois.json");
     let temporary = path.with_extension("json.new");
     let payload = serde_json::to_vec_pretty(&document)
         .map_err(|error| format!("serialize native MediaPipe ROI diagnostic: {error}"))?;
@@ -32046,7 +32082,7 @@ fn native_mediapipe_tracking_config(
 }
 
 fn write_franken_context_snapshot(frame: &ContextFrame) -> Result<PathBuf, String> {
-    let path = PathBuf::from(format!(
+    let path = runtime_paths::resolve(&format!(
         "/tmp/buttercup-franken-context-{}.raw",
         std::process::id()
     ));
@@ -32439,6 +32475,8 @@ fn receive(
     let mut mediapipe_failures = 0u32;
     let mut mediapipe_retry_at = Instant::now();
     let mut camera_automation_wait: Option<CameraAutomationWait> = None;
+    let mut mediapipe_threads = Vec::<thread::JoinHandle<()>>::new();
+    let mut idle_since = None;
     let mut mediapipe_task: Option<Receiver<(Result<Config, String>, Duration)>> = None;
     let mut mediapipe_task_kind: Option<MediaPipeTaskKind> = None;
     let mut mediapipe_task_authorization: Option<MediaPipeTaskAuthorization> = None;
@@ -32531,6 +32569,10 @@ fn receive(
     let mut display_color_balance = DisplayColorBalance::default();
     let mut scene_inspection_was_active = false;
     while !stop.load(Ordering::Relaxed) {
+        let busy = recorder.is_some() || timed_recording.is_some() || hotkey_recording.is_some()
+            || mediapipe_task.is_some() || !config.model_streams.is_empty();
+        if tracking_demand::idle_due(&shared, busy, &mut idle_since) { break; }
+        mediapipe_threads.retain_mut(|worker| !worker.is_finished());
         // Generic object inspection owns coarse captures exclusively. It never
         // passes a hat/ear/mouth to the anatomical tracker or calibration.
         if mediapipe_task.is_none() && shared.lock().is_ok_and(|state| state.sam31_object_inspection) {
@@ -32709,6 +32751,11 @@ fn receive(
             let mut source_queue_budget = source_queue_budget::SourceQueueBudget::new(MAX_TRACKING_QUEUE_AGE);
             host_telemetry.last_packet_arrival = None;
             loop {
+                let busy = recorder.is_some() || timed_recording.is_some() || hotkey_recording.is_some()
+                    || mediapipe_task.is_some() || !config.model_streams.is_empty();
+                if tracking_demand::idle_due(&shared, busy, &mut idle_since) {
+                    return Err("THRONE_IDLE_HANDOFF".into());
+                }
                 let follow_paused = shared.lock().map(|state| state.region_follow_paused).unwrap_or(true);
                 roi_tracker.readmission_enabled_mask = if shared.lock().is_ok_and(|state| state.second_roi_enabled) { 3 } else { 1 };
                 roi_tracker.sync_region_follow_pause(follow_paused, config.eyes, config.origin, applied_region_mask);
@@ -33505,7 +33552,7 @@ fn receive(
                             );
                         }
                         match export_eye_ppm(
-                            Path::new("/tmp/buttercup-fine-context-latest.ppm"),
+                            &runtime_paths::resolve("/tmp/buttercup-fine-context-latest.ppm"),
                             &display,
                             header.width,
                             header.height,
@@ -34535,6 +34582,10 @@ fn receive(
                             if proposal_eye < sam31_latest_proposals.len()
                                 && region_admits_observation(applied_region_mask, proposal_eye,
                                     sam31_proposal_source(&proposals).timestamp_ns, region_observation_floor_ns[proposal_eye])
+                                // An iris fit far outside anatomy at the projected
+                                // scale (e.g. a glasses rim) is not an eye.
+                                && proposals.outer_fit.as_ref().is_none_or(|fit| eye_scene_model::limbus_radius_plausible(
+                                    fit.ellipse.major_radius, config.centimeter_scales[proposal_eye]))
                                 && proposals.prompt_generation == sam31_prompt_bundle_generation
                                 && sam31_sessions[proposal_eye].admits_result(
                                     sam31_proposal_source(&proposals),
@@ -34556,6 +34607,8 @@ fn receive(
                             if result_eye < sam31_latest.len()
                                 && region_admits_observation(applied_region_mask, result_eye,
                                     result.source_timestamp_ns, region_observation_floor_ns[result_eye])
+                                && eye_scene_model::limbus_radius_plausible(
+                                    result.sensor_outer_ellipse.major_radius, config.centimeter_scales[result_eye])
                                 && result.prompt_generation == sam31_prompt_bundle_generation
                                 && sam31_sessions[result_eye].admits_result(
                                     sam31_result_source(&result),
@@ -34827,6 +34880,13 @@ fn receive(
                     && native_material_admissible
                     && native_specular_admissible
                     && native_scale_kinematically_supported;
+                // Direct native boundary measurement on this exact RAW source.
+                // Never use held identity, cached SAM results or aggregate presence.
+                camera_cooperation::observe_eye(
+                    index,
+                    native_strong_limbus_measurement,
+                    recording_trace.source_receipt(index as u32 + 1, header.timestamp_ns),
+                );
                 let native_scale_admission = (segmentation_mode == SegmentationMode::Native
                     && native_geometrically_strong && native_material_admissible && native_specular_admissible)
                     .then(|| {
@@ -37480,7 +37540,7 @@ fn receive(
                         );
                     }
                     if let Some(verification) = provisional_focus_verification.take() {
-                        let _ = fs::remove_file(UNCROPPED_ROUGH_FOCUS_RECEIPT);
+                        let _ = fs::remove_file(runtime_paths::resolve(UNCROPPED_ROUGH_FOCUS_RECEIPT));
                         eprintln!(
                             "RAW provisional focus candidate={} passed strict fine-eye validation; released rollback anchor={} and scheduled the native two-neighbor fine refinement",
                             verification.candidate_position, verification.anchor_position,
@@ -37796,7 +37856,7 @@ fn receive(
                                     controller.metric_label(),
                                     !provisional,
                                 );
-                                let _ = fs::write("/tmp/buttercup-raw-iris-focus.json", record);
+                                let _ = fs::write(runtime_paths::resolve("/tmp/buttercup-raw-iris-focus.json"), record);
                                 if !provisional {
                                     verified_focus_reference = Some(VerifiedFocusReference {
                                         eye: controller.focus_eye,
@@ -37825,7 +37885,7 @@ fn receive(
                     if provisional {
                         verified_focus_reference = None;
                         session_current_focus_frames = [0; 2];
-                        let _ = fs::remove_file(MEDIAPIPE_FULL_BASE_CACHE);
+                        let _ = fs::remove_file(runtime_paths::resolve(MEDIAPIPE_FULL_BASE_CACHE));
                         return Err(format!(
                             "{MEDIAPIPE_REACQUIRE}one-time rough focus completed; validating the new VCM position with a fresh full-sensor semantic seed"
                         ));
@@ -37894,6 +37954,11 @@ fn receive(
                 } else {
                     (empty_view(), empty_view(), empty_view(), empty_view())
                 };
+                let abyss = if display_only_previews {
+                    Arc::new(raw10_abyss_preview(&raw, header.width, header.height, header.sensor_x, header.sensor_y))
+                } else {
+                    empty_view()
+                };
                 let (specular_motion_compensated, specular_map, cross_polarized, diffuse, illumination, albedo) =
                     if display_only_previews {
                         let specular_views = specular_map_trackers[index].observe(
@@ -37918,7 +37983,7 @@ fn receive(
                 let sclera_vein_graph = Arc::new(sclera_vein_graph);
                 if last_eye_exports[index].elapsed() >= Duration::from_secs(30) {
                     let label = subject_eye_label(index);
-                    let export_path = format!("/tmp/buttercup-{label}-eye-latest.ppm");
+                    let export_path = runtime_paths::resolve(&format!("/tmp/buttercup-{label}-eye-latest.ppm"));
                     match export_eye_ppm(
                         Path::new(&export_path),
                         &quad_color,
@@ -37928,8 +37993,8 @@ fn receive(
                         Ok(()) => {
                             last_eye_exports[index] = Instant::now();
                             eprintln!(
-                                "exported {label} eye sequence={} sensor={},{} to {export_path}",
-                                header.sequence, header.sensor_x, header.sensor_y
+                                "exported {label} eye sequence={} sensor={},{} to {}",
+                                header.sequence, header.sensor_x, header.sensor_y, export_path.display()
                             );
                         }
                         Err(error) => eprintln!("{label} eye export failed: {error}"),
@@ -37962,6 +38027,7 @@ fn receive(
                     raw_color,
                     quad_luma,
                     raw_luma,
+                    abyss,
                     canny,
                     specular_map,
                     cross_polarized,
@@ -38407,10 +38473,10 @@ fn receive(
                         config.window_size.0,
                         config.window_size.1,
                     );
-                    if fs::write("/tmp/buttercup-raw-eye-runtime.json.new", runtime).is_ok() {
+                    if fs::write(runtime_paths::resolve("/tmp/buttercup-raw-eye-runtime.json.new"), runtime).is_ok() {
                         let _ = fs::rename(
-                            "/tmp/buttercup-raw-eye-runtime.json.new",
-                            "/tmp/buttercup-raw-eye-runtime.json",
+                            runtime_paths::resolve("/tmp/buttercup-raw-eye-runtime.json.new"),
+                            runtime_paths::resolve("/tmp/buttercup-raw-eye-runtime.json"),
                         );
                     }
                     counts = [0, 0];
@@ -38423,6 +38489,7 @@ fn receive(
             }
         })();
         if let Err(error) = result {
+            if error == "THRONE_IDLE_HANDOFF" { break; }
             if error == "SAM_OBJECT_INSPECTION" { continue; }
             if error == MANUAL_ROI_UPDATE {
                 let action = shared
@@ -38581,7 +38648,7 @@ fn receive(
                     let checkerboard_submit =
                         if reacquire_result.is_ok() && checkerboard_configuration.0 {
                             match checkerboard_calibration::load_linear_snapshot(
-                                Path::new(LINEAR_SNAPSHOT_METADATA),
+                                &runtime_paths::resolve(LINEAR_SNAPSHOT_METADATA),
                                 checkerboard_configuration.2,
                                 checkerboard_configuration.3,
                                 checkerboard_configuration.4,
@@ -38989,7 +39056,7 @@ fn receive(
                                     autofocus_retry = Instant::now() + Duration::from_secs(2);
                                     context_focus_grace_until =
                                         Instant::now() + AUTOFOCUS_CONTEXT_GRACE;
-                                    let _ = fs::remove_file(MEDIAPIPE_FULL_BASE_CACHE);
+                                    let _ = fs::remove_file(runtime_paths::resolve(MEDIAPIPE_FULL_BASE_CACHE));
                                 }
                                 let restore = ensure_fine_sensor_mode(&config);
                                 mediapipe_failures = mediapipe_failures.saturating_add(1);
@@ -39054,7 +39121,7 @@ fn receive(
                                 autofocus_retry = Instant::now() + Duration::from_secs(2);
                                 context_focus_grace_until =
                                     Instant::now() + AUTOFOCUS_CONTEXT_GRACE;
-                                let _ = fs::remove_file(MEDIAPIPE_FULL_BASE_CACHE);
+                                let _ = fs::remove_file(runtime_paths::resolve(MEDIAPIPE_FULL_BASE_CACHE));
                             }
                             mediapipe_failures = mediapipe_failures.saturating_add(1);
                             let delay = mediapipe_lost_anatomy_retry_delay(mediapipe_failures);
@@ -39278,7 +39345,7 @@ fn receive(
                     // A selected-eye loss needs an authoritative current
                     // frame. Retrying a stale cached composite can consume
                     // the complete pupil-health budget before a coarse scan.
-                    let _ = fs::remove_file(MEDIAPIPE_FULL_BASE_CACHE);
+                    let _ = fs::remove_file(runtime_paths::resolve(MEDIAPIPE_FULL_BASE_CACHE));
                     roi_tracker.reset_reacquisition_evidence();
                     eprintln!(
                         "MediaPipe live reacquisition started with an immediate full-sensor seed: {reason}"
@@ -39313,7 +39380,7 @@ fn receive(
                 fine_sets_since_mediapipe = 0;
                 let (sender, receiver) = sync_channel(1);
                 let (restore_sender, restore_receiver) = sync_channel(1);
-                thread::Builder::new()
+                let mediapipe_thread = thread::Builder::new()
                     .name(
                         match task_kind {
                             MediaPipeTaskKind::Periodic => "mediapipe-periodic-refresh",
@@ -39338,6 +39405,7 @@ fn receive(
                         let _ = sender.send((result, started.elapsed()));
                     })
                     .map_err(|error| format!("spawn MediaPipe reacquisition: {error}"))?;
+                mediapipe_threads.push(mediapipe_thread);
                 mediapipe_task = Some(receiver);
                 mediapipe_task_kind = Some(task_kind);
                 mediapipe_task_authorization = Some(requested_task_authorization);
@@ -39351,6 +39419,9 @@ fn receive(
                 thread::sleep(Duration::from_millis(300));
             }
         }
+    }
+    for worker in mediapipe_threads {
+        worker.join().map_err(|_| "MediaPipe camera worker panicked".to_string())?;
     }
     if let Some(recorder) = recorder.as_mut() {
         if let Err(error) = recorder.finalize() {
@@ -39382,7 +39453,7 @@ fn receive(
 }
 
 fn resize_surface(
-    surface: &mut Surface<DisplayHandle<'static>, Arc<Window>>,
+    surface: &mut Surface<OwnedDisplayHandle, Arc<Window>>,
     size: PhysicalSize<u32>,
 ) {
     if let (Some(width), Some(height)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
@@ -41063,6 +41134,7 @@ fn draw_eye_with_spatial_debug(
         ViewMode::QuadLuma => frame.quad_luma.as_ref(),
         ViewMode::RawLuma => frame.raw_luma.as_ref(),
         ViewMode::Canny => frame.canny.as_ref(),
+        ViewMode::Abyss => frame.abyss.as_ref(),
     };
     // A presentation-only buffer may not exist yet right after its view is
     // selected (the RAW loop builds it from the next frame on).
@@ -45096,12 +45168,13 @@ fn draw(app: &mut App, state: &mut ScreenWindow) -> Result<(), String> {
             if app.virtual_mouse.as_ref().is_none_or(|mode|mode.resume_display.is_none())
                 && app.calibrated_display != Some(accepted) {
                 app.calibrated_display=Some(accepted);
-                let saved=accepted.save_accepted(Path::new(GAZE_CALIBRATION_PATH),
+                let saved=accepted.save_scoped(&app.calibration_store,
                     app.calibration_capture.as_ref().map(|capture|capture.path.as_path()));
                 if let Ok(mut shared)=app.shared.lock() {
                     shared.monitor_location.offer(plane);
-                    let monitor_saved=shared.monitor_location.save();
+                    let monitor_saved=if app.calibration_store.legacy() { shared.monitor_location.save() } else { Ok(()) };
                     shared.monitor_location.status=match saved.and(monitor_saved) {
+                        Ok(()) if !app.calibration_store.persists()=>"GAZE CALIBRATION SESSION ONLY".into(),
                         Ok(())=>"GAZE CALIBRATION SAVED - RELOADS AT STARTUP".into(),
                         Err(error)=>{eprintln!("CALIBRATION SAVE FAILED: {error}");format!("CALIBRATION SAVE FAILED: {error}")}
                     };
@@ -45450,11 +45523,19 @@ fn draw(app: &mut App, state: &mut ScreenWindow) -> Result<(), String> {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        // Session-managed input must not map a diagnostic toplevel over the
+        // login UI. Gaze preparation and camera handover run on timer ticks,
+        // independently of presentation/redraw callbacks.
+        if self.background_tracking {
+            eprintln!("BACKGROUND TRACKING: no diagnostic window");
+            return;
+        }
         if self.window_state.is_some() {
             return;
         }
         let attributes = Window::default_attributes()
             .with_title("BUTTERCUP Wayland 1x1 RAW Eyes")
+            .with_name("buttercup-eye-viewer", "buttercup-eye-viewer")
             .with_inner_size(LogicalSize::new(1200.0, 850.0));
         let window = Arc::new(
             event_loop
@@ -45488,6 +45569,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
+                if let Ok(mut state)=self.shared.lock() { state.tracking_demand.focused=focused; }
                 if !focused {if let Some(check)=self.accuracy_check.as_mut(){check.session.abort("VIEWER LOST FOCUS");}}
                 if !focused {if let Some(c)=self.recorded_stimulus.as_mut(){if c.session.started.is_some(){c.session.abort("VIEWER LOST FOCUS");self.stop_recorded_stimulus_capture();}}}
             }
@@ -46298,9 +46380,40 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         }
+        if camera_cooperation::yield_requested() {
+            eprintln!("CAMERA HANDOVER: stopping tracking for a queued UPC requester");
+            if let Ok(mut state) = self.shared.lock() {
+                state.mouse_output.command("OFF");
+                state.gaze_focus.disable();
+            }
+            self.stop_calibration_capture(false);
+            if let Some(c) = self.recorded_stimulus.as_mut() {
+                c.session.abort("CAMERA HANDOVER");
+            }
+            self.stop_recorded_stimulus_capture();
+            self.stop.store(true, Ordering::Relaxed);
+            event_loop.exit();
+            return;
+        }
+        let idle = if let Ok(mut state)=self.shared.lock() {
+            state.tracking_demand.visual_task = self.virtual_mouse.is_some() || self.recorded_stimulus.is_some()
+                || self.accuracy_check.is_some();
+            state.tracking_demand.idle
+        } else { false };
+        if idle {
+            if self.eyes.iter().any(Option::is_some) {
+                self.eyes=[None,None]; self.eye_identity_present=[false;2];
+                if let Some(window)=self.window_state.as_ref() {window.window.request_redraw();}
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now()+Duration::from_millis(250)));
+            return;
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now()+Duration::from_millis(16)));
         desktop_gaze::tick(self);
-        wleyes::sync_window(self, event_loop);
-        gaze_cursor::sync_window(self);
+        if !self.background_tracking {
+            wleyes::sync_window(self, event_loop);
+            gaze_cursor::sync_window(self);
+        }
         if let Some(state) = self.window_state.as_ref() {
             state.window.request_redraw();
         }
@@ -46596,7 +46709,13 @@ fn run() -> Result<(), String> {
     eprintln!("CAMERA_MOUNT checked startup mode={} expected={}",camera_mount.label(),
         expected_camera_mount.map_or("not pinned",|m|m.label()));
     camera_mount.warn_if_not_below("viewer startup");
-    let restored_calibration=CalibratedDisplay::load(Path::new(GAZE_CALIBRATION_PATH));
+    let calibration_store = calibration_store::Store::from_env(Path::new(GAZE_CALIBRATION_PATH))?;
+    let loaded = calibration_store.load().and_then(|value| value.map(|v| CalibratedDisplay::from_json(&v)).transpose());
+    let restored_calibration = match loaded {
+        Ok(value) => value,
+        Err(error) if calibration_store.legacy() => { eprintln!("GAZE CALIBRATION READ FAILED: {error}"); None },
+        Err(error) => return Err(format!("scoped gaze calibration: {error}")),
+    };
     if let Some(calibration)=restored_calibration {
         config.focus_eye=calibration.eye;
         config.focus_eye_auto=false;
@@ -46629,7 +46748,9 @@ fn run() -> Result<(), String> {
         Err(error) => eprintln!("native Rust MediaPipe reacquisition unavailable: {error}"),
     }
     let shared = Arc::new(Mutex::new(SharedState {
-        monitor_location: monitor_location::MonitorLocation::load(monitor_location::DEFAULT_PATH),
+        mouse_output: mouse_output::Controller::startup()?,
+        monitor_location: if calibration_store.legacy() { monitor_location::MonitorLocation::load(monitor_location::DEFAULT_PATH) }
+            else { monitor_location::MonitorLocation::session_only() },
         ui_action: None,
         ui_prompt_request: None,
         ui_snapshot: serde_json::Value::Null,
@@ -46712,18 +46833,17 @@ fn run() -> Result<(), String> {
     let receiver_stop = Arc::clone(&stop);
     let receiver = thread::Builder::new()
         .name("raw-eye-receiver".to_string())
-        .spawn(move || receive(config, receiver_shared, receiver_stop))
+        .spawn(move || tracking_demand::supervise(config, receiver_shared, receiver_stop))
         .map_err(|error| error.to_string())?;
     let event_loop = EventLoop::new().map_err(|error| error.to_string())?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let display = event_loop
-        .display_handle()
+    // run_app consumes the event loop. Keep its connection alive until all
+    // softbuffer surfaces/context are dropped, including windowless tracking.
+    let context = Context::new(event_loop.owned_display_handle())
         .map_err(|error| error.to_string())?;
-    let context = Context::new(unsafe {
-        std::mem::transmute::<DisplayHandle<'_>, DisplayHandle<'static>>(display)
-    })
-    .map_err(|error| error.to_string())?;
     let mut app = App {
+        background_tracking: env::var("BUTTERCUP_BACKGROUND").as_deref() == Ok("1"),
+        calibration_store,
         wleyes_window: None,
         gaze_cursor_window: None,
         recording_metadata: recording_trace::scene::HostMetadata::default(),
@@ -46801,6 +46921,10 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
+    if let Err(error) = runtime_paths::initialize() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
     let offline_command = env::args().nth(1);
     let result = match offline_command.as_deref() {
         Some("--camera-cooperation-check") => camera_cooperation::check_startup(),
@@ -46876,6 +47000,9 @@ fn main() {
     // Successful live return has joined both camera/control workers. On an
     // early error keep ownership until process exit closes all remaining FDs.
     if result.is_ok() { camera_cooperation::finish(); }
+    // All camera/control workers have joined and leases are released. A
+    // supervisor may restart only if this session still wants eye tracking.
+    if camera_cooperation::yielded() { std::process::exit(75); }
 }
 
 #[cfg(test)]
@@ -53516,6 +53643,7 @@ mod tests {
             raw_color: Arc::new(vec![0; 16]),
             quad_luma: Arc::new(vec![0; 16]),
             raw_luma: Arc::new(vec![0; 16]),
+            abyss: Arc::new(vec![0; 16]),
             canny: Arc::new(vec![0; 16]),
             specular_map: Arc::new(vec![0; 16]),
             cross_polarized: Arc::new(vec![0; 16]),
@@ -71331,5 +71459,26 @@ mod calibration_replay_scorer {
             }
         }
         std::fs::write(std::env::var("BUTTERCUP_CAL_SCORES").unwrap(), out).unwrap();
+    }
+}
+
+impl Drop for TemporalCannyGeometryWorker {
+    fn drop(&mut self) {
+        let (pending, ready)=&*self.work;
+        {
+            let mut guard=pending.lock().unwrap_or_else(|e|e.into_inner());
+            self.worker_stop.store(true,Ordering::Release);
+            guard.take();
+        }
+        ready.notify_all();
+        if let Some(worker)=self._thread.take() { let _=worker.join(); }
+    }
+}
+impl Drop for DrivingSegmentationWorker {
+    fn drop(&mut self) {
+        self.worker_stop.store(true,Ordering::Release);
+        let (unused,_)=sync_channel(1);
+        drop(std::mem::replace(&mut self.work,unused));
+        if let Some(worker)=self._thread.take() { let _=worker.join(); }
     }
 }

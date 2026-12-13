@@ -69,3 +69,13 @@ extern "C" void buttercup_sam_stream_leave(void* handle) noexcept {
     }
     delete owner;
 }
+
+// Called only after every live analysis worker has joined. Do not reset the
+// CUDA device: other libraries in this process may still own a context.
+extern "C" bool buttercup_sam_release_idle_cache() noexcept {
+    try {
+        auto* allocator=c10::cuda::CUDACachingAllocator::get();
+        if (allocator && allocator->initialized()) allocator->emptyCache();
+        return true;
+    } catch (...) { return false; }
+}

@@ -326,3 +326,174 @@ pub fn color_preview(
         })
         .collect()
 }
+
+/// ABYSS pupil view (2026-11-14; levels rule from the pupil-visibility study, refit on Rob's own lighting). Per 4x4
+/// quad-Bayer cell R/G/B means (black 50), f = 0.58 lnR + 0.30 lnG - 0.11 lnB (LDA fit of pupil vs iris), 3x3 median
+/// on the cell grid. The iris disc is found without any detector: darkest-circle search (disc mean vs surrounding
+/// ring, square approximations via summed-area tables, glint cells excluded). Levels black = p2 and white = p75 of
+/// the disc, logistic S-curve gain 4, so the iris stays mid-to-light grey and only the pupil goes black. With no
+/// usable disc it falls back to the dark Otsu class of the central box. Glints are cyan. Presentation only.
+pub fn raw10_abyss_preview(values: &[u16], width: usize, height: usize, sensor_x: u32, sensor_y: u32) -> Vec<u32> {
+    if width < 16 || height < 16 || values.len() < width * height {
+        return vec![0; width * height];
+    }
+    let (cw, ch) = (width / 4, height / 4);
+    let colour = |x: usize, y: usize| -> usize {
+        let qy = ((y as u32 + sensor_y) % 4) / 2;
+        let qx = ((x as u32 + sensor_x) % 4) / 2;
+        match (qy, qx) { (0, 0) => 0, (1, 1) => 2, _ => 1 }
+    };
+    let mut raw_f = vec![0f32; cw * ch];
+    let mut peak = vec![0u16; cw * ch];
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let mut sum = [0f32; 3];
+            let mut count = [0f32; 3];
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    let (x, y) = (cx * 4 + dx, cy * 4 + dy);
+                    let v = values[y * width + x];
+                    let c = colour(x, y);
+                    sum[c] += (v as f32 - 50.0).max(0.5);
+                    count[c] += 1.0;
+                    peak[cy * cw + cx] = peak[cy * cw + cx].max(v);
+                }
+            }
+            let m = |c: usize| (sum[c] / count[c].max(1.0)).max(0.5);
+            raw_f[cy * cw + cx] = 0.58 * m(0).ln() + 0.30 * m(1).ln() - 0.11 * m(2).ln();
+        }
+    }
+    let mut sorted_peak = peak.clone();
+    sorted_peak.sort_unstable();
+    let median = sorted_peak[sorted_peak.len() / 2] as f32;
+    let glint: Vec<bool> = peak.iter().map(|&p| p >= 1000 || (p as f32 - 50.0) > 3.0 * (median - 50.0).max(20.0)).collect();
+    // 3x3 median over non-glint neighbours
+    let mut fq = raw_f.clone();
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let mut v: Vec<f32> = Vec::with_capacity(9);
+            for yy in cy.saturating_sub(1)..(cy + 2).min(ch) {
+                for xx in cx.saturating_sub(1)..(cx + 2).min(cw) {
+                    if !glint[yy * cw + xx] { v.push(raw_f[yy * cw + xx]); }
+                }
+            }
+            if !v.is_empty() {
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                fq[cy * cw + cx] = v[v.len() / 2];
+            }
+        }
+    }
+    // summed-area tables of valid feature and valid count
+    let (sw, sh) = (cw + 1, ch + 1);
+    let mut s_f = vec![0f64; sw * sh];
+    let mut s_n = vec![0f64; sw * sh];
+    for y in 0..ch {
+        for x in 0..cw {
+            let ok = !glint[y * cw + x];
+            let i = (y + 1) * sw + x + 1;
+            s_f[i] = if ok { fq[y * cw + x] as f64 } else { 0.0 } + s_f[i - 1] + s_f[i - sw] - s_f[i - sw - 1];
+            s_n[i] = if ok { 1.0 } else { 0.0 } + s_n[i - 1] + s_n[i - sw] - s_n[i - sw - 1];
+        }
+    }
+    let rect = |t: &[f64], x0: i64, y0: i64, x1: i64, y1: i64| -> f64 {
+        let (x0, y0) = (x0.clamp(0, cw as i64) as usize, y0.clamp(0, ch as i64) as usize);
+        let (x1, y1) = (x1.clamp(0, cw as i64) as usize, y1.clamp(0, ch as i64) as usize);
+        if x1 <= x0 || y1 <= y0 { return 0.0; }
+        t[y1 * sw + x1] - t[y0 * sw + x1] - t[y1 * sw + x0] + t[y0 * sw + x0]
+    };
+    let mut best: Option<(f64, i64, i64, f32)> = None;
+    for r in 8..=28usize {
+        let rf = r as f64;
+        let a = (0.815 * rf).round() as i64;           // square of equal area to the disc |d| < 0.92 R
+        let ri = (0.957 * rf).round() as i64;          // ring 1.08 R .. 1.35 R as a square annulus of equal areas
+        let ro = (1.196 * rf).round() as i64;
+        let (area_in, area_ring) = (((2 * a) * (2 * a)) as f64, ((2 * ro) * (2 * ro) - (2 * ri) * (2 * ri)) as f64);
+        for cy in 0..ch as i64 {
+            for cx in 0..cw as i64 {
+                let n_in = rect(&s_n, cx - a, cy - a, cx + a, cy + a);
+                if n_in < 0.6 * area_in { continue; }
+                let n_out = rect(&s_n, cx - ro, cy - ro, cx + ro, cy + ro) - rect(&s_n, cx - ri, cy - ri, cx + ri, cy + ri);
+                if n_out < 0.5 * area_ring { continue; }
+                let mean_in = rect(&s_f, cx - a, cy - a, cx + a, cy + a) / n_in;
+                let mean_out = (rect(&s_f, cx - ro, cy - ro, cx + ro, cy + ro) - rect(&s_f, cx - ri, cy - ri, cx + ri, cy + ri)) / n_out;
+                let score = mean_out - mean_in;
+                if best.map_or(true, |b| score > b.0) { best = Some((score, cx, cy, rf as f32)); }
+            }
+        }
+    }
+    let percentile = |mut v: Vec<f32>, p: f32| -> f32 {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        v[((v.len() - 1) as f32 * p) as usize]
+    };
+    let mut levels: Option<(f32, f32)> = None;
+    if let Some((score, bx, by, br)) = best {
+        if score > 0.0 {
+            let mut inside = Vec::new();
+            for y in 0..ch {
+                for x in 0..cw {
+                    let d = ((x as f32 - bx as f32).powi(2) + (y as f32 - by as f32).powi(2)).sqrt();
+                    if d < 0.92 * br && !glint[y * cw + x] { inside.push(fq[y * cw + x]); }
+                }
+            }
+            if inside.len() >= 30 { levels = Some((percentile(inside.clone(), 0.02), percentile(inside, 0.75))); }
+        }
+    }
+    let (lo, hi) = levels.unwrap_or_else(|| {
+        let mut central = Vec::new();
+        for y in ch / 6..ch - ch / 6 {
+            for x in cw / 5..cw - cw / 5 {
+                if !glint[y * cw + x] { central.push(fq[y * cw + x]); }
+            }
+        }
+        if central.len() < 4 { central = fq.clone(); }
+        central.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let lo = central[(central.len() - 1) * 2 / 100];
+        // Otsu threshold over the central histogram; white point = p80 of the dark class
+        let (min, max) = (central[0], central[central.len() - 1]);
+        let bins = 64usize;
+        let mut hist = vec![0f64; bins];
+        for &v in &central { hist[(((v - min) / (max - min).max(1e-6)) * (bins as f32 - 1.0)) as usize] += 1.0; }
+        let total: f64 = hist.iter().sum();
+        let sum_all: f64 = hist.iter().enumerate().map(|(i, h)| i as f64 * h).sum();
+        let (mut w0, mut s0, mut best_t, mut best_v) = (0.0, 0.0, 0usize, -1.0);
+        for (i, h) in hist.iter().enumerate() {
+            w0 += h; s0 += i as f64 * h;
+            let w1 = total - w0;
+            if w0 == 0.0 || w1 == 0.0 { continue; }
+            let between = w0 * w1 * (s0 / w0 - (sum_all - s0) / w1).powi(2);
+            if between > best_v { best_v = between; best_t = i; }
+        }
+        let cut = min + (best_t as f32 + 1.0) / bins as f32 * (max - min);
+        let dark: Vec<f32> = central.iter().copied().filter(|&v| v <= cut).collect();
+        let hi = if dark.len() >= 4 { percentile(dark, 0.80) } else { central[(central.len() - 1) * 8 / 10] };
+        (lo, hi)
+    });
+    let span = (hi - lo).max(1e-3);
+    let gain = 4.0f32;
+    let logistic = |t: f32| 1.0 / (1.0 + (-gain * (t - 0.5)).exp());
+    let (l0, l1) = (logistic(0.0), logistic(1.0));
+    let sample = |fx: f32, fy: f32| -> f32 {
+        let x = (fx - 0.5).clamp(0.0, (cw - 1) as f32);
+        let y = (fy - 0.5).clamp(0.0, (ch - 1) as f32);
+        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(cw - 1), (y0 + 1).min(ch - 1));
+        let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+        let a = fq[y0 * cw + x0] * (1.0 - tx) + fq[y0 * cw + x1] * tx;
+        let b = fq[y1 * cw + x0] * (1.0 - tx) + fq[y1 * cw + x1] * tx;
+        a * (1.0 - ty) + b * ty
+    };
+    let mut out = vec![0u32; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let (cx, cy) = ((x / 4).min(cw - 1), (y / 4).min(ch - 1));
+            if glint[cy * cw + cx] {
+                out[y * width + x] = 0x0030_e5f2;
+                continue;
+            }
+            let t = (sample((x as f32 + 0.5) / 4.0, (y as f32 + 0.5) / 4.0) - lo) / span;
+            let g = (((logistic(t) - l0) / (l1 - l0)).clamp(0.0, 1.0) * 255.0).round() as u32;
+            out[y * width + x] = (g << 16) | (g << 8) | g;
+        }
+    }
+    out
+}

@@ -187,6 +187,9 @@ fn prepared_frame(app: &App) -> Result<(EyeFrame,Selection,crate::recording_trac
 }
 
 fn current_sample(app: &App) -> Result<(Sample, Selection), &'static str> {
+    if !app.shared.lock().map_err(|_| "paused: viewer state unavailable")?.monitor_location.input_available() {
+        return Err("paused: monitor pose required for supervised input");
+    }
     let (frame,selection,trace)=prepared_frame(app)?;
     let gaze = authorized_gaze(&frame, selection.policy.prompt_generation, &trace)?;
     let calibration = app
@@ -508,6 +511,16 @@ mod tests {
         let recording=path.with_extension("tar");
         original.save_accepted(&path,Some(&recording)).unwrap();
         let restored=crate::CalibratedDisplay::load(&path).unwrap();
+        // The same fitted payload remains usable only in its explicit runtime scope.
+        use std::os::unix::fs::DirBuilderExt;
+        let scoped_dir=path.parent().unwrap().join(format!("scoped-{stamp}"));
+        std::fs::DirBuilder::new().mode(0o700).create(&scoped_dir).unwrap();
+        let scoped=crate::calibration_store::Store::Scoped {
+            path:std::fs::canonicalize(&scoped_dir).unwrap().join("fit.json"), scope:"uid:test:session:a".into()};
+        original.save_scoped(&scoped,None).unwrap();
+        let scoped_fit=crate::CalibratedDisplay::from_json(&scoped.load().unwrap().unwrap()).unwrap();
+        assert_eq!(scoped_fit,restored);
+        std::fs::remove_dir_all(scoped_dir).unwrap();
         let archive=recording.with_extension("gaze-calibration.json");
         assert_eq!(crate::CalibratedDisplay::load(&archive).unwrap(),restored);
         let mut replacement=original;

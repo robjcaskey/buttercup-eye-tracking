@@ -69,6 +69,7 @@ pub(crate) struct MonitorLocation {
     pub saved: bool,
     pub status: String,
     path: PathBuf,
+    persistent: bool,
 }
 impl Default for MonitorLocation {
     fn default() -> Self {
@@ -78,10 +79,14 @@ impl Default for MonitorLocation {
             saved: false,
             status: "BUILT-IN MONITOR POSE".into(),
             path: DEFAULT_PATH.into(),
+            persistent: true,
         }
     }
 }
 impl MonitorLocation {
+    pub(crate) fn session_only() -> Self {
+        Self { path: PathBuf::new(), persistent: false, status: "MONITOR POSE REQUIRED FOR SUPERVISED INPUT".into(), ..Self::default() }
+    }
     pub fn load(path: impl AsRef<Path>) -> Self {
         let mut state = Self {
             path: path.as_ref().to_path_buf(),
@@ -120,6 +125,11 @@ impl MonitorLocation {
             .into();
         }
     }
+    /// Development defaults remain available to standalone diagnostics, but
+    /// cannot silently steer a supervised desktop or incoming login user.
+    pub(crate) fn input_available(&self) -> bool {
+        self.persistent || self.candidate.is_some()
+    }
     pub fn effective_plane(&self) -> VirtualDisplayPlane {
         self.candidate.unwrap_or(self.default_plane)
     }
@@ -128,6 +138,7 @@ impl MonitorLocation {
             .is_some_and(|p| !same_pose(p, self.default_plane) || !self.saved)
     }
     pub fn save(&mut self) -> Result<(), String> {
+        if !self.persistent { return Err("monitor pose is scoped to this tracker session".into()); }
         let plane = self.candidate.unwrap_or(self.default_plane);
         if !valid(plane) {
             return Err("invalid monitor pose; previous default preserved".into());
@@ -142,7 +153,8 @@ impl MonitorLocation {
         Ok(())
     }
     pub fn snapshot(&self) -> Value {
-        json!({"path":self.path,"saved":self.saved,"status":self.status,
+        json!({"path":self.persistent.then_some(&self.path),"saved":self.saved,"status":self.status,
+            "input_available":self.input_available(),
             "default_pose":plane_json(self.default_plane),"latest_accepted_pose":self.candidate.map(plane_json),
             "session_pose":plane_json(self.effective_plane()),
             "unsaved_candidate":self.unsaved_candidate()})
@@ -179,6 +191,32 @@ pub(crate) fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scoped_input_requires_an_explicit_valid_pose_and_does_not_restore_development_geometry() {
+        let mut state = MonitorLocation::session_only();
+        assert!(!state.input_available());
+        assert_eq!(state.snapshot()["input_available"], false);
+        let mut invalid = VirtualDisplayPlane::development_default();
+        invalid.width_inches = f64::NAN;
+        state.offer(invalid);
+        assert!(!state.input_available());
+        let accepted = VirtualDisplayPlane::development_default();
+        state.offer(accepted); // Explicit acceptance, not an implicit default.
+        assert!(state.input_available());
+        assert_eq!(state.effective_plane(), accepted);
+        assert!(!MonitorLocation::session_only().input_available());
+        assert!(MonitorLocation::default().input_available(), "standalone diagnostics retain their development behavior");
+    }
+
+    #[test]
+    fn scoped_monitor_pose_never_writes_the_development_default() {
+        let mut state = MonitorLocation::session_only();
+        state.offer(VirtualDisplayPlane::development_default());
+        assert!(state.save().is_err());
+        assert!(!state.saved);
+        assert!(state.snapshot()["path"].is_null());
+    }
+
     #[test]
     fn accepted_calibration_is_session_only_until_explicit_save() {
         let dir = std::env::temp_dir().join(format!(

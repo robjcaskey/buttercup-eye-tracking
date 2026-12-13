@@ -443,3 +443,22 @@ screen and waits for fresh, sustained sign evidence before the usual stationary
 targets. It times out explicitly after 20 seconds; it does not guess a sign or
 train calibration on the moving target. Already usable gaze skips that phase.
 See [the acquisition investigation and live-retest notes](docs/sign-acquisition-trials.md#live-retest-follow-up).
+
+Session-managed background tracking uses `BUTTERCUP_BACKGROUND=1`. The viewer
+keeps its timer-driven frame preparation, gaze output, control socket, and camera
+handover, but creates no diagnostic toplevel or cartoon/cursor overlay windows.
+The Throne session supervisor sets this mode for its children. Standalone
+launches retain the diagnostic UI by default. Background mode does not supply
+calibration: input still requires the normal valid, fresh gaze and scoped
+calibration checks. Use an explicit calibration workflow before relying on it
+for a new user.
+
+The software-rendering context now owns its Winit display handle. This keeps the
+Wayland connection alive through shutdown even when no window was created;
+previously an extended borrowed lifetime could crash during windowless teardown.
+
+Supervised input does not use the built-in development monitor plane. Until an
+explicitly accepted pose is available (or restored through a matching scoped
+calibration), mouse status reports `paused: monitor pose required for supervised
+input`. The stored plane is eye-relative; it is not a machine-wide camera-to-
+monitor transform and must not be copied between people as if it were one.

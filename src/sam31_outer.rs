@@ -8193,6 +8193,64 @@ mod runtime {
         })
     }
 
+    /// Exact-label teacher (2026-11-14, synthetic renders; Rob authorised synthetic Obelisk models): the render's exact
+    /// six-head masks replace SAM, and SAM is never loaded. Butter Obelisk's supervision rule is kept: the outer-iris
+    /// target counts only where the same RAW-qualified geometry selector (mask ellipse fit + RAW ring support gate)
+    /// accepts it on this frame, the pupil only where the shared pupil selector accepts it inside that outer fit;
+    /// windows with no iris at all are exact negatives. Annulus and sclera are exact; eyelid heads are unsupervised.
+    pub(super) fn export_exact_teacher<I,F>(masks_path:&Path,frames:I,mut visitor:F)->Result<usize,String>
+    where I:Iterator<Item=Result<(serde_json::Value,Arc<RawFrame>),String>>,
+          F:FnMut(serde_json::Value,student::TeacherSample)->Result<(),String> {
+        use std::io::{Read,Seek,SeekFrom};
+        let regime=PreprocessRegime::configured_live()?;
+        let plane=FRAME_HEIGHT*FRAME_WIDTH;
+        let mut file=std::fs::File::open(masks_path).map_err(|e|format!("exact masks: {e}"))?;
+        let mut count=0;
+        for item in frames {
+            let (row,source)=item?;let started=Instant::now();
+            let mut image=vec![0u8;plane*3];
+            write_preprocessed_filmstrip(std::slice::from_ref(&source),regime,&mut image)?;
+            let index=row["index"].as_u64().ok_or("exact export row without index")?;
+            let mut masks=vec![0u8;plane*SEMANTIC_PROMPT_COUNT];
+            file.seek(SeekFrom::Start(index*(plane*SEMANTIC_PROMPT_COUNT) as u64)).map_err(|e|e.to_string())?;
+            file.read_exact(&mut masks).map_err(|e|format!("exact masks for row {index}: {e}"))?;
+            let luma=raw_luma(std::slice::from_ref(&source)).into_iter().next().ok_or("RAW luma unavailable")?;
+            let head=|p:usize|&masks[p*plane..(p+1)*plane];
+            let outer_present=head(OUTER_IRIS_PROMPT).iter().any(|&v|v>0);
+            let pupil_present=head(PUPIL_DISK_PROMPT).iter().any(|&v|v>0);
+            let fitted=if outer_present {tracker_fit_review(head(OUTER_IRIS_PROMPT),FRAME_WIDTH,FRAME_HEIGHT)} else {None};
+            let fit_plausible=fitted.is_some();let candidate=fitted.map(|fit| {let native=model_ellipse_in_source(fit.ellipse,source.width);(native,raw_ring_support(&luma,native))});
+            let selected_outer=candidate.filter(|(_,support)|live_detector_raw_gate_passes(*support));
+            let mut pupil=None;let mut pupil_query=None;
+            if let Some((outer,_))=selected_outer {
+                if pupil_present {
+                    let output=InferenceOutput{logits:Tensor::zeros([1],(Kind::Float,Device::Cpu)),masks:head(PUPIL_DISK_PROMPT).to_vec(),
+                        scores:vec![1.0],query_count:1,mask_width:FRAME_WIDTH,mask_height:FRAME_HEIGHT,video_features:None};
+                    pupil=select_pupil_observation_from_masks(Some(&output),true,&luma,&source,outer,None,&mut pupil_query).map(|(fit,_)|fit.ellipse);
+                }
+            }
+            let mut weights=Vec::new();let mut reports=Vec::new();
+            for prompt in 0..SEMANTIC_PROMPT_COUNT {
+                let weight:f32=match prompt {
+                    OUTER_IRIS_PROMPT=>if selected_outer.is_some() || !outer_present {1.0} else {0.0},
+                    PUPIL_DISK_PROMPT=>if pupil.is_some() || (!pupil_present && !outer_present) {1.0} else {0.0},
+                    1|3=>1.0,
+                    _=>0.0,
+                };
+                weights.push(weight);reports.push(serde_json::json!({"prompt":prompt,"query":null,"score":null,"weight":weight}));
+            }
+            let raw_image=student::prepare_raw(&source)?;
+            visitor(row,student::TeacherSample {image,raw_image,masks,weights,report:serde_json::json!({"heads":reports,
+                "outer_ellipse":ellipse_diagnostic(selected_outer.map(|s|s.0)),"raw_admitted":selected_outer.is_some(),
+                "raw_score":selected_outer.map(|s|s.1.score),"pupil_ellipse":ellipse_diagnostic(pupil),
+                "exact_outer_present":outer_present,"exact_pupil_present":pupil_present,"outer_fit_plausible":fit_plausible,
+                "outer_ring_support":candidate.map(|(_,s)|format!("{s:?}")),
+                "teacher":"exact-render-masks","teacher_ms":started.elapsed().as_secs_f64()*1000.0})})?;
+            count+=1;if count%100==0 {eprintln!("STUDENT_EXACT frames={count}");}
+        }
+        Ok(count)
+    }
+
     pub(super) fn student_worker(lane:usize,model_path:PathBuf,request:RequestReceiver,
         results:SyncSender<OuterResult>,proposals:SyncSender<Arc<ProposalMasks>>,
         status:Arc<Mutex<StatusSnapshot>>,stop:Arc<AtomicBool>) {
@@ -8203,6 +8261,9 @@ mod runtime {
         eprintln!("OBELISK_DEVICE lane={lane} requested={} selected={device:?}",
             student::InferenceDevice::configured().unwrap_or_default().label());
         let mut stream=None;let mut model=None;let mut state=LiveTrackerState::default();
+        // The viewer can cycle between student models (same mode, different
+        // weights); reload here, on the worker, so the camera loop never waits.
+        let mut loaded_path:Option<PathBuf>=None;
         while let Ok(request)=request.recv() {
             if stop.load(AtomicOrdering::Acquire) {break;}
             let batch=match request {WorkerRequest::Batch(batch)=>batch,WorkerRequest::Scene(scene)=> {
@@ -8211,7 +8272,12 @@ mod runtime {
             let started=Instant::now();let mut encode_ms=0;let mut stages=None;
             let run:Result<OuterResult,String>=(|| {
                 if device.is_cuda() && stream.is_none() {stream=Some(WorkerStream::enter()?);}
-                if model.is_none() {update_status(&status,"loading",if device.is_cuda(){"loading Obelisk on GPU"}else{"loading Obelisk on CPU"});model=Some(student::Model::load_on_device(&model_path,device)?);}
+                let wanted=if student::active_model_index()==0 {model_path.clone()} else {student::default_model_path()};
+                if model.is_none() || loaded_path.as_ref()!=Some(&wanted) {
+                    update_status(&status,"loading",&format!("loading {} on {}",student::configured_display_name(),if device.is_cuda(){"GPU"}else{"CPU"}));
+                    model=None;model=Some(student::Model::load_on_device(&wanted,device)?);loaded_path=Some(wanted);
+                    eprintln!("EYE_STUDENT_MODEL lane={lane} loaded {}",student::configured_display_name());
+                }
                 let source=batch.frames.last().ok_or("student received no source")?;
                 let input=LiveTrackerInput {tracking_epoch:batch.tracking_epoch,prompt_generation:batch.prompt_generation,
                     sequence:source.sequence,timestamp_ns:source.timestamp_ns,sensor_origin:(source.sensor_x,source.sensor_y),width:source.width,height:source.height};
@@ -8234,8 +8300,9 @@ mod runtime {
             let elapsed_ms=batch.submitted_at.elapsed().as_millis() as u64;
             match run {
                 Ok(mut result)=> {result.elapsed_ms=elapsed_ms;let _=results.try_send(result);
-                    let name=if model.as_ref().is_some_and(|m|m.raw_native){"BUTTER OBELISK RAW 16-PHASE F32"}else{"RGB STUDENT"};
-                    update_status(&status,"ready",&format!("{name} {} + shared RAW/conic gates",if device.is_cuda(){"GPU"}else{"CPU"}));}
+                    let kind=if model.as_ref().is_some_and(|m|m.raw_native){"RAW 16-PHASE F32"}else{"RGB"};
+                    update_status(&status,"ready",&format!("{} {kind} {} + shared RAW/conic gates",
+                        student::configured_display_name().to_ascii_uppercase(),if device.is_cuda(){"GPU"}else{"CPU"}));}
                 Err(error)=> {let state=if error.starts_with("SAM31 ") {"rejected"}else {"error"};update_status(&status,state,&error);}
             }
             if let Ok(mut s)=status.lock() {s.completed_batches+=1;s.last_elapsed_ms=Some(elapsed_ms);s.last_encode_ms=Some(encode_ms);s.student_stages_ms=stages;
@@ -11480,5 +11547,16 @@ mod tests {
         assert!(!boundary.contains(&((3 * width + 3) as u32)));
         assert!(boundary.contains(&((2 * width + 2) as u32)));
         assert!(binary_mask_boundary_indices(&mask[..10], width, height).is_empty());
+    }
+}
+
+/// Return unused model allocations after the tracking session has fully stopped.
+pub(crate) fn release_idle_cache() {
+    #[cfg(feature="sam31")]
+    unsafe {
+        extern "C" { fn buttercup_sam_release_idle_cache() -> bool; }
+        if !buttercup_sam_release_idle_cache() {
+            eprintln!("SAM idle cache release unavailable");
+        }
     }
 }

@@ -22,10 +22,14 @@ use std::{
 
 static SESSION: Mutex<Option<Arc<Session>>> = Mutex::new(None);
 static STOP: AtomicBool = AtomicBool::new(false);
+static YIELDED: AtomicBool = AtomicBool::new(false);
 static WATCHDOG: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 const LIMIT: u64 = 65536;
 
 mod diagnostics;
+mod presence;
+mod podbay;
+pub(crate) use presence::observe_eye;
 
 fn err(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
@@ -240,11 +244,14 @@ struct Lease {
     lock: File,
     descriptor: Value,
     owner: Value,
+    presence: Mutex<presence::Publisher>,
 }
 struct Session {
     root_path: PathBuf,
     capture: SocketAddr,
     control: SocketAddr,
+    // Remote disconnect precedes dropping the retained local hardware lock.
+    remote: Option<podbay::Remote>,
     lease: Option<Lease>,
 }
 
@@ -306,17 +313,35 @@ fn first_request(requests: &Dir, camera: &str, attachment: &str) -> io::Result<O
 }
 
 impl Session {
-    fn acquire(
+    /// A pending request asks us to stop workers, not to unlock underneath
+    /// them. The caller must join capture/control before calling finish().
+    fn yield_requested(&self) -> io::Result<bool> {
+        self.check(None)?;
+        let Some(lease) = &self.lease else { return Ok(false); };
+        Ok(first_request(
+            &lease.camera_dir.child("requests")?,
+            text(&lease.descriptor, "camera_id")?,
+            text(&lease.descriptor, "attachment_id")?,
+        )?.is_some())
+    }
+
+    #[cfg(test)]
+    fn acquire(root_path:PathBuf,capture:SocketAddr,control:SocketAddr,wait:Duration)->io::Result<Self> {
+        Self::acquire_with_remote(root_path,capture,control,wait,false)
+    }
+    fn acquire_with_remote(
         root_path: PathBuf,
         capture: SocketAddr,
         control: SocketAddr,
         wait: Duration,
+        remote_enabled: bool,
     ) -> io::Result<Self> {
         if !entry_exists(&root_path)? {
             return Ok(Self {
                 root_path,
                 capture,
                 control,
+                remote: if remote_enabled {Some(podbay::Remote::queue(capture,wait)?)} else {None},
                 lease: None,
             });
         }
@@ -343,10 +368,13 @@ impl Session {
         let instance = unique()?;
         let request_id = unique()?;
         let filename = format!("{request_id}.json");
-        let request = json!({"schema":"upc.request.v1","request_id":request_id,"requester_instance":instance,
+        let mut request = json!({"schema":"upc.request.v1","request_id":request_id,"requester_instance":instance,
             "pid":std::process::id(),"camera_id":id,"attachment_id":attachment,"purpose":"eye tracking camera session",
             "created_unix_ms":now_ms(),"ttl_ms":15000,"expected_max_hold_ms":3600000,"please_yield_within_ms":1500});
+        let presence = presence::Publisher::configured();
+        request["presence_offer"] = presence.offer();
         requests.publish(&filename, &request)?;
+        let mut remote=None;
         let acquired = (|| {
             let end = Instant::now() + wait;
             let mut renewed = Instant::now();
@@ -360,14 +388,31 @@ impl Session {
                 if !same_attachment(&d, &current) {
                     return Err(err("UPC attachment changed during acquisition"));
                 }
-                if first_request(&requests, &id, attachment)?.as_deref() == Some(&request_id) {
+                // New presence services acknowledge the fixed handover window before
+                // we take control. Legacy descriptors retain the original contract.
+                let needs_handover_ack = d["capabilities"].as_array().is_some_and(|v|
+                    v.iter().any(|cap| cap == "presence-handover-v1"));
+                let handover_ready = !needs_handover_ack || camera_dir.read("handover.json").ok()
+                    .and_then(|(bytes, _)| serde_json::from_slice::<Value>(&bytes).ok())
+                    .is_some_and(|event| event["schema"] == "upc.handover.v1"
+                        && event["request_id"] == request_id && event["attachment_id"] == attachment
+                        && event["requester_instance"] == instance
+                        && event["expected_handover_duration_ms"] == 3000);
+                // Queue the camera priority after the handover acknowledgment,
+                // before acquiring the host lock. Other waiting high-priority
+                // clients are therefore visible when the current owner leaves.
+                if handover_ready && remote_enabled && remote.is_none() {
+                    remote=Some(podbay::Remote::queue(capture,Duration::from_secs(2))?);
+                }
+                let remote_granted=remote.as_ref().map_or(Ok(!remote_enabled),podbay::Remote::granted)?;
+                if handover_ready && remote_granted && first_request(&requests, &id, attachment)?.as_deref() == Some(&request_id) {
                     let lock = camera_dir.open_file("control.lock", libc::O_RDWR)?;
                     private(&lock, false)?;
                     let result =
                         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
                     if result == 0 {
                         let current = descriptor(&camera_dir, &id, capture, control)?;
-                        let retained = camera_dir.open_file("control.lock", libc::O_RDWR)?;
+                        let retained = camera_dir.open_file("control.lock", libc::O_RDONLY)?;
                         if !same_file(&lock, &retained)?
                             || !same_attachment(&d, &current)
                             || first_request(&requests, &id, attachment)?.as_deref()
@@ -377,9 +422,10 @@ impl Session {
                                 "UPC attachment, queue, or lock changed after acquisition",
                             ));
                         }
-                        let owner = json!({"schema":"upc.owner.v1","camera_id":id,"attachment_id":attachment,
+                        let mut owner = json!({"schema":"upc.owner.v1","camera_id":id,"attachment_id":attachment,
                             "owner_instance":instance,"pid":std::process::id(),"request_id":request_id,
                             "purpose":"eye tracking camera session","acquired_unix_ms":now_ms()});
+                        owner["presence_offer"] = presence.offer();
                         camera_dir.publish("owner.json", &owner)?;
                         return Ok((lock, owner));
                     }
@@ -400,16 +446,19 @@ impl Session {
             root_path,
             capture,
             control,
+            remote,
             lease: Some(Lease {
                 root,
                 camera_dir,
                 lock,
                 descriptor: d,
                 owner,
+                presence: Mutex::new(presence),
             }),
         })
     }
     fn check(&self, endpoint: Option<SocketAddr>) -> io::Result<()> {
+        if let Some(remote)=&self.remote {remote.check()?;}
         if endpoint.is_some_and(|a| a != self.capture && a != self.control) {
             return Err(err(
                 "camera endpoint changed without a new cooperative session",
@@ -430,7 +479,7 @@ impl Session {
         }
         let id = text(&lease.descriptor, "camera_id")?;
         let camera = root.child("cameras")?.child(id)?;
-        let lock = camera.open_file("control.lock", libc::O_RDWR)?;
+        let lock = camera.open_file("control.lock", libc::O_RDONLY)?;
         if !same_file(&camera.0, &lease.camera_dir.0)? || !same_file(&lock, &lease.lock)? {
             return Err(err(
                 "retained UPC camera directory or lock inode was replaced",
@@ -453,9 +502,24 @@ impl Session {
 
 /// Runs before any camera setup or worker creation. Contention waits inside
 /// this call; failure is a startup error, never a direct-camera fallback.
-pub(crate) fn start(capture: &str, control: &str) -> Result<(), String> {
+pub(crate) fn start(capture: &str, control: &str) -> Result<(), String> {start_impl(capture,control,true)}
+
+/// Poll from the UI lifecycle, including when tracking is idle. This does not
+/// release either lease. An absent session is allowed for offline viewer modes;
+/// all actual camera access still requires assert_access().
+pub(crate) fn yield_requested() -> bool {
+    let current = SESSION.lock().unwrap_or_else(|_| fatal("camera session mutex poisoned"));
+    let requested = current.as_ref().is_some_and(|session| session.yield_requested()
+        .unwrap_or_else(|e| fatal(&format!("camera handover check failed: {e}"))));
+    if requested { YIELDED.store(true, Ordering::Release); }
+    requested
+}
+
+/// Distinguish voluntary handover from user shutdown for a session supervisor.
+pub(crate) fn yielded() -> bool { YIELDED.load(Ordering::Acquire) }
+fn start_impl(capture: &str, control: &str, remote_enabled:bool) -> Result<(), String> {
     let root = runtime_root();
-    let session = Session::acquire(
+    let session = Session::acquire_with_remote(
         root.clone(),
         capture
             .parse()
@@ -464,6 +528,7 @@ pub(crate) fn start(capture: &str, control: &str) -> Result<(), String> {
             .parse()
             .map_err(|e| format!("control endpoint: {e}"))?,
         Duration::from_secs(10),
+        remote_enabled,
     )
     .map_err(|e| {
         eprintln!(
@@ -473,11 +538,17 @@ pub(crate) fn start(capture: &str, control: &str) -> Result<(), String> {
         eprintln!("CAMERA RECOVERY: restore the UPC camera publisher and its fresh descriptor, or wait for the current owner to release the camera. An existing unavailable runtime cannot authorize standalone access. Do not delete the runtime or replace its lock. See docs/camera-startup.md.");
         format!("UPC camera startup refused: {e}")
     })?;
+    if let Some(remote)=&session.remote {remote.activate(Duration::from_secs(10)).map_err(|e|format!("Podbay control startup refused: {e}"))?;}
     eprintln!(
         "CAMERA SESSION: ownership={} capture={capture} control={control} runtime={}",
         if session.lease.is_some() { "UPC retained lease" } else { "standalone; UPC runtime absent" },
         root.display(),
     );
+    if let Some(lease) = &session.lease {
+        if let Err(e) = presence::publish(lease, false) {
+            eprintln!("UPC startup unknown publication unavailable: {e}");
+        }
+    }
     let mut current = SESSION
         .lock()
         .unwrap_or_else(|_| fatal("camera session mutex poisoned"));
@@ -526,6 +597,9 @@ pub(crate) fn finish() {
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(lease) = &self.lease {
+            if let Err(e) = presence::publish(lease, true) {
+                eprintln!("UPC final unknown publication failed: {e}");
+            }
             let mut owner = lease.owner.clone();
             owner["state"] = json!("released");
             // Still holding the kernel lock. On abnormal process termination
@@ -537,20 +611,29 @@ impl Drop for Session {
     }
 }
 
-/// Headless diagnostic using exactly the viewer's startup/ownership guard.
-/// No camera commands, GUI, raw frames, or inference are needed to test handoff.
+/// Headless integration check of both ownership layers and authenticated sockets.
+/// Activates smart-ROI and checks metadata/control, without a GUI or frame payload.
 pub(crate) fn check_startup() -> Result<(), String> {
-    let capture =
-        env::var("BUTTERCUP_CAMERA_ADDRESS").unwrap_or_else(|_| "192.168.88.10:5001".into());
-    let control = env::var("BUTTERCUP_VCM_ADDRESS").unwrap_or_else(|_| "192.168.88.10:5002".into());
-    start(&capture, &control)?;
-    assert_access(Some(capture.parse().map_err(|e| format!("camera: {e}"))?));
-    assert_access(Some(control.parse().map_err(|e| format!("control: {e}"))?));
-    println!(
-        "{}",
-        json!({"protocol":"buttercup_camera_cooperation_check_v1","ownership":"validated","camera_commands_sent":0})
-    );
-    Ok(())
+    let capture=env::var("BUTTERCUP_CAMERA_ADDRESS").unwrap_or_else(|_|"192.168.88.10:5001".into());
+    let control=env::var("BUTTERCUP_VCM_ADDRESS").unwrap_or_else(|_|"192.168.88.10:5002".into());
+    let hold_ms=env::var("BUTTERCUP_CAMERA_CHECK_HOLD_MS").unwrap_or_else(|_|"0".into()).parse::<u64>().map_err(|e|e.to_string())?;
+    if hold_ms>5000{return Err("camera check hold is limited to 5000ms".into());}
+    let started=Instant::now();start(&capture,&control)?;
+    let result=(||->Result<(),String> {
+        let mut replies=Vec::new();
+        for (endpoint,command,prefix) in [(&capture,"SENSOR GET","OK SENSOR "),(&control,"PING","OK PONG")] {
+            let address=endpoint.parse().map_err(|e|format!("endpoint: {e}"))?;
+            let mut stream=connect_timeout(&address,Duration::from_secs(2)).map_err(|e|e.to_string())?;
+            stream.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e|e.to_string())?;
+            writeln!(stream,"{command}").map_err(|e|e.to_string())?;
+            let mut reply=Vec::new();loop{let mut byte=[0u8];stream.read_exact(&mut byte).map_err(|e|e.to_string())?;reply.push(byte[0]);if reply.len()>512{return Err("oversized diagnostic reply".into());}if byte[0]==b'\n'{break;}}
+            let reply=String::from_utf8(reply).map_err(|e|e.to_string())?;
+            if !reply.starts_with(prefix){return Err(format!("camera check refused: {reply}"));}replies.push(reply.trim().to_owned());
+        }
+        println!("{}",json!({"protocol":"buttercup_camera_cooperation_check_v2","ownership":"validated","authenticated_capture":true,"authenticated_control":true,"hardware_commands_sent":2,"startup_ms":started.elapsed().as_millis(),"replies":replies}));
+        thread::sleep(Duration::from_millis(hold_ms));Ok(())
+    })();
+    finish();result
 }
 
 fn assert_access(endpoint: Option<SocketAddr>) {
@@ -600,15 +683,26 @@ fn fatal(reason: &str) -> ! {
     std::process::abort()
 }
 
+/// Coordination-only connection, called during startup after exact endpoint
+/// discovery. It can queue priority but cannot capture or operate actuators.
+fn open_coordination(address:SocketAddr,timeout:Duration)->io::Result<TcpStream> {
+    TcpStream::connect_timeout(&address,timeout)
+}
 pub(crate) fn connect_timeout(address: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
     assert_access(Some(*address));
-    let result = TcpStream::connect_timeout(address, timeout);
-    // Ownership loss during a failed TCP attempt is still process-fatal. Only
-    // an ordinary transport failure may reach the caller or recovery hints.
+    let mut result = TcpStream::connect_timeout(address, timeout);
     assert_access(Some(*address));
-    if let Err(error) = &result {
-        diagnostics::connection_failed(*address, timeout, error);
+    if let Ok(stream)=&mut result {
+        let session=SESSION.lock().unwrap_or_else(|_|fatal("camera session mutex poisoned")).clone().unwrap_or_else(||fatal("camera session missing"));
+        if let Some(remote)=&session.remote {
+            if let Err(error)=remote.bind(stream,timeout) {
+                if error.kind()==io::ErrorKind::PermissionDenied {fatal(&error.to_string());}
+                result=Err(error);
+            }
+        }
+        assert_access(Some(*address));
     }
+    if let Err(error) = &result {diagnostics::connection_failed(*address, timeout, error);}
     result
 }
 
@@ -806,7 +900,7 @@ mod tests {
         match mode.as_str() {
             "transport" => {
                 let endpoint = env::var("BUTTERCUP_UPC_TEST_ENDPOINT").unwrap();
-                start(&endpoint, "127.0.0.1:1").unwrap();
+                start_impl(&endpoint, "127.0.0.1:1", false).unwrap();
                 for _ in 0..2 {
                     let error = connect_timeout(&endpoint.parse().unwrap(), Duration::from_millis(100))
                         .unwrap_err();
@@ -826,14 +920,14 @@ mod tests {
                 );
             }
             "watchdog" => {
-                start("127.0.0.1:5001", "127.0.0.1:5002").unwrap();
+                start_impl("127.0.0.1:5001", "127.0.0.1:5002", false).unwrap();
                 let root = runtime_root();
                 fs::write(root.join("version"), "2\n").unwrap();
                 thread::sleep(Duration::from_secs(2));
             }
             "appeared" => {
                 let root = runtime_root();
-                start("127.0.0.1:5001", "127.0.0.1:5002").unwrap();
+                start_impl("127.0.0.1:5001", "127.0.0.1:5002", false).unwrap();
                 fs::create_dir(root).unwrap();
                 thread::sleep(Duration::from_secs(2));
             }

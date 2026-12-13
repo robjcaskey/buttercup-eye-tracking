@@ -77,6 +77,7 @@ mapfile -t unexpected_files < <(
       ./src/bootstrapability.rs \
       ./src/bootstrapability/tests.rs \
       ./src/bin/buttercup_bootstrap_check.rs \
+      ./src/bin/buttercup_prepare_metahuman_relight.rs \
       ./src/bin/buttercup_calibration_sign.rs \
       ./src/bin/buttercup_calibration_sign/data.rs \
       ./src/bin/buttercup_calibration_sign/train.rs \
@@ -207,13 +208,24 @@ mapfile -t unexpected_files < <(
       ./src/recorded_bundle.rs \
       ./src/display_pose_wireframe.rs \
       ./src/monitor_location.rs \
+      ./src/calibration_store.rs \
+      ./src/runtime_paths.rs \
       ./src/mouse_output.rs \
       ./src/mouse_output/linux.rs \
+      ./src/mouse_output/wayland.rs \
+      ./src/mouse_output/kde.rs \
+      ./src/mouse_output/gnome.rs \
+      ./src/mouse_output/dwell.rs \
       ./src/desktop_gaze.rs \
       ./src/wleyes.rs \
       ./src/wleyes/argb.rs \
+      ./src/gaze_cursor/overlay.rs \
+      ./src/gaze_focus/soft.rs \
       ./src/presence_protocol.rs \
       ./src/camera_cooperation.rs \
+      ./src/tracking_demand.rs \
+      ./src/camera_cooperation/presence.rs \
+      ./src/camera_cooperation/podbay.rs \
       ./src/camera_cooperation/diagnostics.rs \
       ./src/camera_cooperation/tests.rs \
       ./src/bin/buttercup_eyewear_review.rs \
@@ -317,6 +329,7 @@ mapfile -t unexpected_files < <(
       ./src/sam31_boundary_logits.rs \
       ./src/sam31_student.rs \
       ./src/sam31_student_raw.rs \
+      ./src/sam31_student_crop.rs \
       ./src/sam31_pipeline.rs \
       ./src/source_queue_budget.rs \
       ./src/student_preview.rs \

@@ -1933,6 +1933,20 @@ pub(crate) struct CentimeterScaleEstimate {
 }
 
 pub(crate) const ROUGH_LIMBUS_DIAMETER_MM: f64 = 12.0;
+/// Widest adult visible-iris diameters (normal range about 10.7-12.9 mm).
+pub(crate) const LIMBUS_DIAMETER_RANGE_MM: [f64; 2] = [10.0, 13.5];
+
+/// Whether an outer-limbus fit's major radius (sensor px) is anatomically
+/// possible at this projected scale, using the scale's own uncertainty bounds
+/// and the widest iris range. The projection stays a coarse prior: this only
+/// rejects fits far outside anatomy, such as a glasses rim traced as an iris.
+/// Without a scale estimate nothing is rejected.
+pub(crate) fn limbus_radius_plausible(radius_px: f64, scale: Option<CentimeterScaleEstimate>) -> bool {
+    let Some(scale) = scale else { return true };
+    let low = LIMBUS_DIAMETER_RANGE_MM[0] / 20.0 * scale.minimum_px;
+    let high = LIMBUS_DIAMETER_RANGE_MM[1] / 20.0 * scale.maximum_px;
+    radius_px.is_finite() && (low..=high).contains(&radius_px)
+}
 
 pub(crate) fn centimeter_scale_half_width(
     previous: Option<CentimeterScaleEstimate>,
@@ -2001,4 +2015,28 @@ pub(crate) fn coarse_centimeter_scales(
             semantic_center_sensor: [sensor_centers[index].0, sensor_centers[index].1],
         })
     })
+}
+
+#[cfg(test)]
+mod limbus_scale_tests {
+    use super::*;
+
+    fn scale(estimate_px: f64, minimum_px: f64, maximum_px: f64) -> Option<CentimeterScaleEstimate> {
+        Some(CentimeterScaleEstimate { estimate_px, minimum_px, maximum_px, movement_fraction: 0.0,
+            reacquisition_count: 1, semantic_center_sensor: [0.0, 0.0] })
+    }
+
+    #[test]
+    fn far_eyes_pass_and_glasses_rims_fail_at_the_live_scales() {
+        // Recorded 2026-10-02: near 127 px/10mm in [80, 174]; leaning back
+        // 90 px/10mm in [28, 132] while the projection was re-widening.
+        let near = scale(127.5, 80.4, 174.4);
+        let far = scale(90.2, 28.1, 132.2);
+        assert!(limbus_radius_plausible(68.0, near), "a near iris");
+        assert!(limbus_radius_plausible(40.0, far), "a far iris (80 px across)");
+        assert!(!limbus_radius_plausible(125.0, far), "the glasses-rim fit accepted at 25.9 s");
+        assert!(!limbus_radius_plausible(25.0, near), "a pupil-sized ring at near scale");
+        assert!(!limbus_radius_plausible(f64::NAN, near));
+        assert!(limbus_radius_plausible(125.0, None), "no projected scale, no veto");
+    }
 }

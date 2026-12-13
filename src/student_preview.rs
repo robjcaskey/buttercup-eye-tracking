@@ -78,6 +78,13 @@ pub(super) fn source_pixels(frame: &EyeFrame, mode: ViewMode) -> Option<Arc<Vec<
                 100,
             ),
             ViewMode::RawLuma => raw10_luma_preview(&p.source_raw, 100),
+            ViewMode::Abyss => raw10_abyss_preview(
+                &p.source_raw,
+                p.source_width,
+                p.source_height,
+                p.source_sensor_origin.0,
+                p.source_sensor_origin.1,
+            ),
             ViewMode::QuadLuma => {
                 quad_luma_preview(&p.source_raw, p.source_width, p.source_height, 100)
             }

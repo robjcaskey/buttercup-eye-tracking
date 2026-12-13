@@ -105,3 +105,101 @@ Restart the viewer after the service is ready. `--camera-cooperation-check`
 checks ownership only; it does not connect to the camera or certify frames.
 Confirm fresh eye images before pressing **M** for calibration. A restored saved
 calibration is not evidence that a new nine-point run has passed.
+
+## Unified Podbay session leases
+
+Current Buttercup requires the camera's SESSION 1 extension on the standard data
+port. During startup it discovers UPC, publishes the three-second handover offer,
+waits for acknowledgment, and queues camera priority 100 before acquiring the
+host lock. That coordination socket cannot capture or control hardware. After
+both leases are held, it explicitly requests smart-roi and waits for matching
+applied generation. Every capture/control connection through the mandatory
+camera gateway sends the current session/epoch/credential first. Revocation or
+session loss is a process-fatal ownership failure, including for open streams.
+Workers join before shutdown publishes unknown and releases remote/local leases.
+There is no fallback to an old or unavailable camera session protocol.
+
+While still waiting for the local UPC lock, a tentative remote grant may be
+preempted by a higher-priority requester. No sensor commands or data sockets are
+authorized in that state. Buttercup waits for a fresh grant and credential.
+Once mode activation begins, revocation remains fatal; it never resumes an
+already-authorized capture stream after ownership loss. This distinction avoids
+losing tracking permanently when recognition's remote request is delayed behind
+its local lease acquisition.
+
+## Voluntary local handover
+
+The live viewer checks for fresh UPC requests for its current camera attachment,
+including while idle. A queued requester stops pointer output and tracking,
+exits the event loop, and joins capture/control workers before releasing either
+camera lease. The process returns status 75 after a successful voluntary
+handover; ordinary user shutdown returns 0. Invalid ownership still aborts the
+process and is never interpreted as a voluntary yield.
+
+The viewer does not restart itself. Throne has an experimental QEMU-tested
+session supervisor; full camera/greeter integration is still pending. It must distinguish
+status 75 from user shutdown, retain the user's tracking preference, and verify
+that the originating session still owns the destination before restarting.
+Blind automatic restart is not safe across login/user switches. The current
+uinput backend is seat-wide and does not yet provide that input isolation.
+
+For the QEMU Sway/KDE integration, select `BUTTERCUP_POINTER_BACKEND=wayland`.
+This uses wlr virtual-pointer when advertised, otherwise KDE's explicitly
+authorized private fake-input protocol, and binds each pointer
+to its original Wayland connection. Connection loss disables output; it never
+reconnects or falls back to uinput. OFF destroys that connection. The compositor
+must expose the protocol; this is not yet a GNOME input backend. The default
+remains `uinput` for existing desktop installations, so the new isolation is
+only present when explicitly selected. Absolute coordinates currently span the
+compositor's output layout; the guest test uses one output per compositor.
+When the supervisor supplies `BUTTERCUP_COMPOSITOR_ID=PID:STARTTIME`, each new
+pointer verifies the connected socket peer against that process identity before
+registering a device. This prevents a restart race from migrating pointer output
+to a replacement compositor using the old socket name.
+
+KDE requires an executable-matching desktop entry declaring
+`X-KDE-Wayland-Interfaces=org_kde_kwin_fake_input` (without a trailing semicolon).
+The viewer does not install this declaration or disable KWin permission checks.
+This is a private KDE integration protocol, not a stable cross-desktop API.
+KDE coordinates use xdg-output logical positions and sizes, including negative
+origins. Targets in display-layout gaps are rejected. A layout change makes the
+connection refuse further output until explicitly recreated; restoring the old
+layout does not clear that refusal. Native Plasma Keyboard needs its `AnyInput`
+visibility setting to work with a gaze pointer rather than touch input.
+
+QEMU checks cover the real Rust KDE backend entering accepted/rejected PINs on
+the existing lock keyboard, permission refusal, compositor identity mismatch,
+and refusal/recovery around display scale changes. These use deterministic
+targets; they do not establish live gaze, camera handover on KDE, or inactive-VT
+isolation. The desktop supervisor must still stop its tracker on lock/inactivity.
+
+## Supervised pointer startup
+
+`BUTTERCUP_MOUSE_OUTPUT_ON_START=1` requests pointer output during viewer
+startup through the normal mouse controller. Missing/`0` retains the standalone
+OFF default; other values fail startup. Device failures also fail startup.
+This option neither provides a gaze target nor reuses one from a prior process: a
+fresh, valid source is still required before movement. The session supervisor
+pairs it with `BUTTERCUP_POINTER_BACKEND=wayland`, a pinned compositor identity,
+and a private `BUTTERCUP_CONTROL_SOCKET`. It must stop the viewer when the
+session becomes locked/inactive. No host service is installed by this change.
+
+The ignored QEMU ownership fixture now invokes this same controller startup
+path and verifies that the compositor pointer is enabled but has no initial
+target. Its test coordinates remain deterministic, not real eye inference.
+
+## Scoped calibration storage
+
+Standalone launches retain the development calibration path. A supervisor may
+set `BUTTERCUP_CALIBRATION_SCOPE` plus `BUTTERCUP_CALIBRATION_PATH` to select a
+private, absolute profile path. Its parent must be owned by the viewer user and
+have mode 0700. Scoped files are written mode 0600 and include the scope and
+owning UID; another scope, an unscoped file, symlink or public file is rejected.
+This metadata is a calibration context, not proof of authentication.
+
+Scope `volatile` must have no path. It neither reads nor writes a startup
+profile, and is used for the greeter until trusted subject/profile selection
+exists. A manually accepted fit still works in memory; a restart discards it.
+Scoped/volatile launches do not load or save the development monitor-pose
+file; a loaded scoped fit supplies its own plane. Offline explicit-file
+exports retain their existing format and archive behavior.

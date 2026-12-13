@@ -1,14 +1,46 @@
 //! Opt-in, absolute desktop pointer output, plus explicit look-and-click.
-//! No acceleration or easing; clicks happen only on request at the gaze point.
+//! No acceleration or easing; selection is explicit or opt-in dwell at fresh gaze.
 //!
-//! Device lifetime is the enable switch: OFF drops the uinput descriptor. An
+//! Device lifetime is the enable switch: OFF drops the pointer connection. An
 //! open/setup/write failure is fail-closed; there is no permission escalation.
 use serde_json::{json, Value};
 use std::io;
 use std::time::{Duration, Instant};
 
+mod kde;
+mod gnome;
+mod dwell;
 mod linux;
-pub(crate) use linux::UinputPointer;
+mod wayland;
+
+pub(crate) enum DesktopPointer {
+    Uinput(linux::UinputPointer),
+    Wayland(wayland::WaylandPointer),
+}
+
+impl DesktopPointer {
+    fn create() -> io::Result<Self> {
+        match std::env::var("BUTTERCUP_POINTER_BACKEND").as_deref() {
+            Ok("wayland") => wayland::WaylandPointer::create().map(Self::Wayland),
+            Ok("uinput") | Err(std::env::VarError::NotPresent) =>
+                linux::UinputPointer::create().map(Self::Uinput),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "BUTTERCUP_POINTER_BACKEND must be wayland or uinput")),
+        }
+    }
+}
+
+impl Pointer for DesktopPointer {
+    fn backend(&self) -> &'static str {
+        match self { Self::Uinput(_) => "/dev/uinput", Self::Wayland(p) => p.backend() }
+    }
+    fn position(&mut self, point: [i32; 2]) -> io::Result<()> {
+        match self { Self::Uinput(p) => p.position(point), Self::Wayland(p) => p.position(point) }
+    }
+    fn click(&mut self, point: [i32; 2], button: Button) -> io::Result<()> {
+        match self { Self::Uinput(p) => p.click(point, button), Self::Wayland(p) => p.click(point, button) }
+    }
+}
 
 pub(crate) const DEVICE_NAME: &str = "Buttercup Gaze Pointer";
 pub(crate) const DEVICE_IDENTIFIER: &str = "0:0:Buttercup_Gaze_Pointer";
@@ -17,6 +49,7 @@ pub(crate) const AXIS_MAX: i32 = 65_535;
 pub(crate) const MAX_SOURCE_AGE: Duration = Duration::from_millis(500);
 
 pub(crate) trait Pointer: Send {
+    fn backend(&self) -> &'static str { "/dev/uinput" }
     fn position(&mut self, point: [i32; 2]) -> io::Result<()>;
     /// Move to `point`, press and release `button` in one atomic report.
     fn click(&mut self, point: [i32; 2], button: Button) -> io::Result<()>;
@@ -44,7 +77,7 @@ pub(crate) struct Sample {
     pub target: (f64, f64),
 }
 
-pub(crate) struct Controller<D = UinputPointer> {
+pub(crate) struct Controller<D = DesktopPointer> {
     device: Option<D>,
     generation: u64,
     enabled_at: Option<Instant>,
@@ -57,6 +90,7 @@ pub(crate) struct Controller<D = UinputPointer> {
     /// Opened ahead of use so the compositor has registered it.
     click_device: Option<D>,
     clicks: u64,
+    dwell: dwell::Dwell,
 }
 
 impl<D> Default for Controller<D> {
@@ -72,16 +106,29 @@ impl<D> Default for Controller<D> {
             error: None,
             click_device: None,
             clicks: 0,
+            dwell: dwell::Dwell::default(),
         }
     }
 }
 
 impl<D: Pointer> Controller<D> {
+    fn startup_with(value: &str, now: Instant, open: impl FnOnce() -> io::Result<D>) -> Result<Self, String> {
+        let enabled = match value {
+            "0" => false,
+            "1" => true,
+            _ => return Err("BUTTERCUP_MOUSE_OUTPUT_ON_START must be 0 or 1".into()),
+        };
+        let mut controller = Self::default();
+        controller.set_enabled_with(enabled, now, open)?;
+        Ok(controller)
+    }
+
     pub(crate) fn enabled_generation(&self) -> Option<u64> {
         self.device.as_ref().map(|_| self.generation)
     }
 
     pub(crate) fn invalidate_global_settings(&mut self) {
+        self.dwell.interrupt();
         self.last_target = None;
         if self.device.is_some() {
             self.pause = "paused: global gaze settings changed";
@@ -91,6 +138,7 @@ impl<D: Pointer> Controller<D> {
     }
 
     fn disable(&mut self) {
+        self.dwell.reset();
         self.device = None;
         self.generation = self.generation.wrapping_add(1);
         self.enabled_at = None;
@@ -134,10 +182,14 @@ impl<D: Pointer> Controller<D> {
     }
 
     pub(crate) fn snapshot(&self) -> Value {
+        let backend = self.device.as_ref().or(self.click_device.as_ref()).map(Pointer::backend);
         json!({
-            "enabled": self.device.is_some(), "device": "/dev/uinput",
-            "device_name": DEVICE_NAME, "input_identifier": DEVICE_IDENTIFIER,
-            "mode": "absolute", "clicks": "look-and-click on request",
+            "enabled": self.device.is_some(),
+            "device": backend,
+            "device_name": DEVICE_NAME,
+            "input_identifier": (backend == Some("/dev/uinput")).then_some(DEVICE_IDENTIFIER),
+            "mode": "absolute", "clicks": if self.dwell.delay.is_some() { "dwell and explicit look-and-click" } else { "look-and-click on request" },
+            "dwell_ms": self.dwell.delay.map(|d|d.as_millis()),
             "click_device_ready": self.device.is_some() || self.click_device.is_some(), "emitted_clicks": self.clicks,
             "status": if self.error.is_some() { "error" } else { self.pause },
             "error": self.error, "emitted_positions": self.emitted,
@@ -176,11 +228,13 @@ impl<D: Pointer> Controller<D> {
         let sample = match sample {
             Ok(sample) => sample,
             Err(reason) => {
+                self.dwell.interrupt();
                 self.pause = reason;
                 return None;
             }
         };
         if sample.age > MAX_SOURCE_AGE {
+            self.dwell.interrupt();
             self.pause = "paused: stale gaze source";
             return None;
         }
@@ -189,6 +243,7 @@ impl<D: Pointer> Controller<D> {
             .zip(self.enabled_at)
             .is_none_or(|(arrived, enabled)| arrived < enabled)
         {
+            self.dwell.interrupt();
             self.pause = "waiting for gaze captured after enabling";
             return None;
         }
@@ -201,14 +256,23 @@ impl<D: Pointer> Controller<D> {
             return None;
         }
         let Some(point) = absolute_position(sample.target) else {
+            self.dwell.interrupt();
             self.pause = "paused: non-finite monitor target";
             return None;
         };
         if let Err(error) = self.device.as_mut().expect("enabled").position(point) {
             self.disable();
-            let message = format!("Mouse movement OFF: /dev/uinput write failed: {error}");
+            let message = format!("Mouse movement OFF: pointer write failed: {error}");
             self.error = Some(message.clone());
             return Some(message);
+        }
+        if self.dwell.observe(now,sample.source,sample.age,sample.target) {
+            if let Err(error)=self.device.as_mut().expect("enabled").click(point,Button::Left) {
+                self.disable();
+                let message=format!("Mouse movement OFF: dwell click failed: {error}");
+                self.error=Some(message.clone());return Some(message);
+            }
+            self.clicks+=1;
         }
         self.last_source = Some(sample.source);
         self.last_target = Some(sample.target);
@@ -244,6 +308,7 @@ impl<D: Pointer> Controller<D> {
         };
         device.click(point, button).map_err(|e| format!("click write failed: {e}"))?;
         self.clicks += 1;
+        self.dwell.selected(target);
         Ok(point)
     }
 
@@ -254,7 +319,7 @@ impl<D: Pointer> Controller<D> {
     }
 }
 
-impl Controller<UinputPointer> {
+impl Controller<DesktopPointer> {
     /// MOUSE CLICK LEFT|RIGHT at `target` (the latest fresh calibrated gaze).
     pub(crate) fn click(&mut self, action: &str, target: Option<(f64, f64)>) -> Value {
         let button = match action.to_ascii_uppercase().as_str() {
@@ -268,7 +333,7 @@ impl Controller<UinputPointer> {
             self.prepare_click_device();
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        match self.click_with(button, target, UinputPointer::create) {
+        match self.click_with(button, target, DesktopPointer::create) {
             Ok(point) => json!({"ok": true, "clicked": format!("{button:?}"), "target": target, "device_point": point}),
             Err(error) => json!({"ok": false, "error": error}),
         }
@@ -276,11 +341,26 @@ impl Controller<UinputPointer> {
 
     /// Open the click-only device ahead of the first look-and-click.
     pub(crate) fn prepare_click_device(&mut self) {
-        self.prepare_click_device_with(UinputPointer::create);
+        self.prepare_click_device_with(DesktopPointer::create);
     }
 }
 
-impl Controller<UinputPointer> {
+impl Controller<DesktopPointer> {
+    /// Supervised sessions explicitly opt in. Standalone launches remain OFF.
+    /// Opening the scoped device does not bypass fresh-source/target checks.
+    pub(crate) fn startup() -> Result<Self, String> {
+        let value = match std::env::var("BUTTERCUP_MOUSE_OUTPUT_ON_START") {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => "0".into(),
+            Err(_) => return Err("invalid BUTTERCUP_MOUSE_OUTPUT_ON_START".into()),
+        };
+        let dwell_value=std::env::var("BUTTERCUP_DWELL_MS").ok();
+        let dwell=dwell::Dwell::configured(dwell_value.as_deref())?;
+        let mut controller=Self::startup_with(&value, Instant::now(), DesktopPointer::create)?;
+        controller.dwell=dwell;
+        Ok(controller)
+    }
+
     pub(crate) fn command(&mut self, action: &str) -> Value {
         let enabled = match action.to_ascii_uppercase().as_str() {
             "STATUS" => return json!({"ok": true, "mouse_output": self.snapshot()}),
@@ -289,7 +369,7 @@ impl Controller<UinputPointer> {
             "TOGGLE" => self.device.is_none(),
             _ => return json!({"ok": false, "error": "MOUSE OUTPUT ON|OFF|TOGGLE|STATUS"}),
         };
-        let result = self.set_enabled_with(enabled, Instant::now(), UinputPointer::create);
+        let result = self.set_enabled_with(enabled, Instant::now(), DesktopPointer::create);
         if let Err(error) = &result {
             eprintln!("{error}");
         }
@@ -298,10 +378,11 @@ impl Controller<UinputPointer> {
 }
 
 fn enable_error(error: &io::Error) -> String {
-    if error.kind() == io::ErrorKind::PermissionDenied {
+    if error.kind() == io::ErrorKind::PermissionDenied
+        && std::env::var("BUTTERCUP_POINTER_BACKEND").as_deref() != Ok("wayland") {
         "Mouse movement remains OFF: no write permission to /dev/uinput. Grant your user write access before enabling; Buttercup will not change permissions or use sudo.".into()
     } else {
-        format!("Mouse movement remains OFF: cannot create /dev/uinput pointer: {error}")
+        format!("Mouse movement remains OFF: cannot create selected pointer: {error}")
     }
 }
 
@@ -324,9 +405,11 @@ mod tests {
         points: Arc<Mutex<Vec<[i32; 2]>>>,
         clicks: Arc<Mutex<Vec<([i32; 2], Button)>>>,
         fail: bool,
+        fail_click: bool,
     }
     impl Pointer for Fake {
         fn click(&mut self, point: [i32; 2], button: Button) -> io::Result<()> {
+            if self.fail_click {return Err(io::ErrorKind::BrokenPipe.into());}
             self.clicks.lock().unwrap().push((point, button));
             Ok(())
         }
@@ -350,6 +433,56 @@ mod tests {
             age,
             target,
         })
+    }
+
+    #[test]
+    fn supervised_startup_requires_fresh_gaze_and_propagates_device_failure() {
+        let now = Instant::now();
+        let mut c = Controller::<Fake>::startup_with("1", now, || Ok(Fake::default())).unwrap();
+        let generation = c.enabled_generation().unwrap();
+        assert!(c.fresh_target().is_none());
+        c.update(generation, now, sample(1, Duration::from_millis(10), (0.5,0.5)));
+        assert!(c.device.as_ref().unwrap().points.lock().unwrap().is_empty());
+        assert!(Controller::<Fake>::startup_with("1", now, || Err(io::ErrorKind::PermissionDenied.into())).is_err());
+        assert!(Controller::<Fake>::startup_with("bad", now, || panic!("invalid setting must not open")).is_err());
+        let off = Controller::<Fake>::startup_with("0", now, || panic!("OFF must not open")).unwrap();
+        assert!(off.enabled_generation().is_none());
+    }
+
+    #[test]
+    fn explicit_selection_cancels_pending_dwell_until_gaze_moves_away() {
+        let now=Instant::now();
+        let mut c=Controller::<Fake>::startup_with("1",now,||Ok(Fake::default())).unwrap();
+        c.dwell=dwell::Dwell::configured(Some("400")).unwrap();
+        let generation=c.enabled_generation().unwrap();
+        c.update(generation,now,sample(0,Duration::ZERO,(0.5,0.5)));
+        c.click_with(Button::Left,Some((0.5,0.5)),||panic!("reuse scoped device")).unwrap();
+        for n in 1..20 {
+            c.update(generation,now+Duration::from_millis(n*100),sample(n,Duration::ZERO,(0.5,0.5)));
+        }
+        assert_eq!(c.snapshot()["emitted_clicks"],1);
+    }
+
+    #[test]
+    fn dwell_uses_scoped_device_and_click_failure_disables_output() {
+        for failed in [false,true] {
+            let now=Instant::now();
+            let mut c=Controller::<Fake>::startup_with("1",now,||Ok(Fake{fail_click:failed,..Fake::default()})).unwrap();
+            c.dwell=dwell::Dwell::configured(Some("400")).unwrap();
+            let generation=c.enabled_generation().unwrap();
+            for n in 0..4 {
+                assert!(c.update(generation,now+Duration::from_millis(n*100),sample(n,Duration::ZERO,(0.5,0.5))).is_none());
+            }
+            let result=c.update(generation,now+Duration::from_millis(400),sample(4,Duration::ZERO,(0.5,0.5)));
+            assert_eq!(result.is_some(),failed);
+            assert_eq!(c.snapshot()["enabled"],!failed);
+            assert_eq!(c.snapshot()["emitted_clicks"],if failed {0} else {1});
+            if !failed {
+                c.disable();
+                c.update(generation,now+Duration::from_secs(1),sample(5,Duration::ZERO,(0.5,0.5)));
+                assert_eq!(c.snapshot()["emitted_clicks"],1);
+            }
+        }
     }
 
     #[test]

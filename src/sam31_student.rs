@@ -5,6 +5,9 @@ use super::*;
 #[path = "sam31_student_raw.rs"]
 pub mod raw;
 #[cfg(feature = "sam31")]
+#[path = "sam31_student_crop.rs"]
+mod crop;
+#[cfg(feature = "sam31")]
 #[path = "bootstrapability.rs"]
 mod bootstrap;
 
@@ -76,16 +79,69 @@ fn display_name_for_architecture(architecture: &str) -> &'static str {
     }
 }
 
-/// A process selects one immutable student model path at startup. Cache only
-/// its validated display identity; never read model files in the render loop.
-/// Stable acquisition/control identifiers remain `eye-student`.
-pub fn configured_display_name() -> &'static str {
-    static NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    NAME.get_or_init(|| {
-        validate_model(&default_model_path()).ok()
-            .and_then(|meta|meta["architecture"].as_str().map(display_name_for_architecture))
-            .unwrap_or("Student missing")
+/// Student models selectable in the live viewer. Entry 0 is the configured
+/// live model (`BUTTERCUP_EYE_STUDENT_MODEL`, default Butter Obelisk); further
+/// entries come from `BUTTERCUP_EYE_STUDENT_EXTRA_MODELS` ("Label=path;...",
+/// default: the experimental synthetic-data v10x candidate) and are listed only
+/// when their weights validate. Every entry shares the Eye Student mode and all
+/// of its options; only the weights differ. Stable acquisition/control
+/// identifiers remain `eye-student`. Display identities are validated once;
+/// model files are never read in the render loop.
+const DEFAULT_EXTRA_MODELS: &str =
+    "Obelisk v10x=data/outputs/metahuman-synth.v1/v10x-optics-e200-r2.ot";
+
+pub struct StudentChoice {
+    pub label: &'static str,
+    pub path: PathBuf,
+}
+
+fn configured_model_path() -> PathBuf {
+    std::env::var_os("BUTTERCUP_EYE_STUDENT_MODEL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data/models/eye_student_raw_v5.ot"))
+}
+
+pub fn model_choices() -> &'static [StudentChoice] {
+    static CHOICES: std::sync::OnceLock<Vec<StudentChoice>> = std::sync::OnceLock::new();
+    CHOICES.get_or_init(|| {
+        let primary = configured_model_path();
+        let label = validate_model(&primary).ok()
+            .and_then(|meta| meta["architecture"].as_str().map(display_name_for_architecture))
+            .unwrap_or("Student missing");
+        let mut choices = vec![StudentChoice { label, path: primary }];
+        let extra = std::env::var("BUTTERCUP_EYE_STUDENT_EXTRA_MODELS")
+            .unwrap_or_else(|_| DEFAULT_EXTRA_MODELS.into());
+        for entry in extra.split(';').filter(|e| !e.trim().is_empty()) {
+            let Some((label, path)) = entry.split_once('=') else { continue };
+            let path = PathBuf::from(path.trim());
+            if validate_model(&path).is_ok() {
+                choices.push(StudentChoice { label: Box::leak(label.trim().to_string().into_boxed_str()), path });
+            } else {
+                eprintln!("EYE_STUDENT_CHOICE skipped {}: weights/manifest unavailable", path.display());
+            }
+        }
+        choices
     })
+}
+
+static ACTIVE_MODEL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn active_model_index() -> usize {
+    ACTIVE_MODEL.load(std::sync::atomic::Ordering::Acquire).min(model_choices().len().saturating_sub(1))
+}
+
+/// Advance to the next student model. Returns false (and selects entry 0)
+/// when the list wraps, so the caller can move on to the next mode.
+pub fn advance_model() -> bool {
+    let next = active_model_index() + 1;
+    let wrapped = next >= model_choices().len();
+    ACTIVE_MODEL.store(if wrapped { 0 } else { next }, std::sync::atomic::Ordering::Release);
+    !wrapped
+}
+
+/// Display name of the active student model.
+pub fn configured_display_name() -> &'static str {
+    model_choices()[active_model_index()].label
 }
 
 #[cfg(test)]
@@ -117,10 +173,12 @@ fn known_architecture_manifest(meta: &serde_json::Value) -> bool {
             && meta["derived_context"] == luma_context_contract())
 }
 
+/// Weights of the active student model (entry 0 unless the viewer cycled).
 pub fn default_model_path() -> PathBuf {
-    std::env::var_os("BUTTERCUP_EYE_STUDENT_MODEL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("data/models/eye_student_raw_v5.ot"))
+    if ACTIVE_MODEL.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return configured_model_path();
+    }
+    model_choices()[active_model_index()].path.clone()
 }
 
 pub fn metadata_path(model: &Path) -> PathBuf {
@@ -491,12 +549,56 @@ mod cuda {
             "index":index,"supervision":"SAM masks, never completed ellipses or 3D ground truth"}),
         )
     }
+    /// Exact-label cache for synthetic renders: no SAM. Inputs are a frames index and a masks file holding six
+    /// FRAME-sized u8 head masks per index row (render ground truth). Weights follow Butter Obelisk's selector rule.
+    fn export_exact(index: &Path, masks_path: &Path, out: &Path) -> Result<(), String> {
+        runtime_output(out)?;
+        std::fs::create_dir(out).map_err(|e| e.to_string())?;
+        let source=bootstrap::current_source(Path::new("."))?;
+        let mut nodes=vec![json!({"id":"source","kind":"source","sha256":source.tree_sha256,"dependencies":[]})];
+        nodes.push(json!({"id":"raw-index","kind":"raw","sha256":hash_file(index)?,"dependencies":[]}));
+        nodes.push(json!({"id":"exact-masks","kind":"measurements","sha256":hash_file(masks_path)?,"dependencies":[]}));
+        nodes.push(json!({"id":"teacher","kind":"derived_data","planned":true,"sha256":null,
+            "dependencies":["source","raw-index","exact-masks"]}));
+        let graph=json!({"schema":bootstrap::SCHEMA,"source":source,"targets":["teacher"],"nodes":nodes});
+        let parsed=bootstrap::parse(&serde_json::to_vec(&graph).map_err(|e|e.to_string())?).map_err(|e|format!("{e:?}"))?;
+        let certificate=bootstrap::validate(&parsed,&source).map_err(|e|format!("{e:?}"))?;
+        write_json(&out.join("bootstrap-graph.json"),&graph)?;
+        write_json(&out.join("bootstrap-preflight.json"),&json!({"certificate":certificate,"raw_inventory":index,
+            "exact_masks":masks_path,"scope":"synthetic render ground truth; no SAM; Rob-authorised synthetic Obelisk data, not a cold bootstrap root"}))?;
+        let mut images = new_writer(&out.join("images.u8"))?;
+        let mut raw_images = new_writer(&out.join("raw-images.f32le"))?;
+        let mut masks = new_writer(&out.join("masks.u8"))?;
+        let mut records = new_writer(&out.join("records.jsonl"))?;
+        let count = runtime::export_exact_teacher(masks_path, source_frames(index)?, |row, sample| {
+            images.write_all(&sample.image).map_err(|e| e.to_string())?;
+            let raw_bytes:Vec<_>=sample.raw_image.iter().flat_map(|v|v.to_le_bytes()).collect();
+            raw_images.write_all(&raw_bytes).map_err(|e|e.to_string())?;
+            masks.write_all(&sample.masks).map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut records, &json!({"input":row,"weights":sample.weights,"teacher":sample.report})).map_err(|e| e.to_string())?;
+            records.write_all(b"\n").map_err(|e| e.to_string())?;
+            Ok(())
+        })?;
+        images.flush().map_err(|e| e.to_string())?;
+        raw_images.flush().map_err(|e| e.to_string())?;
+        masks.flush().map_err(|e| e.to_string())?;
+        records.flush().map_err(|e| e.to_string())?;
+        let source_after=bootstrap::current_source(Path::new("."))?;
+        write_json(&out.join("manifest.json"), &json!({"schema":"buttercup-eye-student-teacher-v2",
+            "raw_input":raw::contract(),"raw_images":"raw-images.f32le","source_before":graph["source"],"source_after":source_after,
+            "payload_hashes":{"images.u8":hash_file(&out.join("images.u8"))?,"raw-images.f32le":hash_file(&out.join("raw-images.f32le"))?,
+                "masks.u8":hash_file(&out.join("masks.u8"))?,"records.jsonl":hash_file(&out.join("records.jsonl"))?},
+            "count":count,"input_shape":[3,FRAME_HEIGHT,FRAME_WIDTH],"prompts":SEMANTIC_PROMPT_LABELS,
+            "preprocess":PreprocessRegime::configured_live()?.label(),"teacher_model":null,"exact_masks":masks_path,
+            "index":index,"supervision":"exact synthetic render masks weighted by the RAW-qualified geometry selector; no SAM"}))
+    }
     struct Dataset {
         images: Tensor,
         masks: Tensor,
         weights: Tensor,
         rows: Vec<Value>,
         manifest: Value,
+        crop_parents: Vec<Option<crop::Parent>>,
     }
     impl Dataset {
         fn load(path: &Path, raw_native:bool) -> Result<Self, String> {
@@ -535,9 +637,15 @@ mod cuda {
                 return Err("dataset payload length mismatch".into());
             }
             let mut weights = Vec::new();
+            let mut crop_parents = Vec::with_capacity(n);
+            let mut crop_masks = crop::MaskCache::new();
             let mut splits = HashMap::new();
             let mut hashes = HashSet::new();
             for row in &rows {
+                if !raw_native && !row["input"]["training_crop"].is_null() {
+                    return Err("oversized native crops require raw16-v1".into());
+                }
+                crop_parents.push(crop::Parent::load(&row["input"], &mut crop_masks)?);
                 let split = row["input"]["student_split"]
                     .as_str()
                     .ok_or("missing split")?;
@@ -593,6 +701,7 @@ mod cuda {
                     .reshape([n as i64, SEMANTIC_PROMPT_COUNT as i64]),
                 rows,
                 manifest,
+                crop_parents,
             })
         }
         fn indices(&self, split: &str) -> Vec<i64> {
@@ -616,6 +725,22 @@ mod cuda {
                     .to_kind(Kind::Float),
                 self.weights.index_select(0, &ids).to_device(device),
             )
+        }
+        fn training_batch(&self, ids: &[i64], device: Device, random: &mut impl FnMut() -> u64)
+            -> Result<(Tensor, Tensor, Tensor), String> {
+            if !ids.iter().any(|i| self.crop_parents[*i as usize].is_some()) {
+                return Ok(self.batch(ids, device));
+            }
+            let (image, truth, weights) = self.batch(ids, Device::Cpu);
+            for (j, i) in ids.iter().enumerate() {
+                if let Some(parent) = &self.crop_parents[*i as usize] {
+                    let rect = parent.rect(Some([random(), random()]));
+                    image.get(j as i64).copy_(&Tensor::from_slice(&parent.fields(rect)?).reshape([16,raw::HEIGHT as i64,raw::WIDTH as i64]));
+                    truth.get(j as i64).copy_(&Tensor::from_slice(&parent.labels(rect,FRAME_WIDTH,FRAME_HEIGHT)?).to_kind(Kind::Float)
+                        .reshape([SEMANTIC_PROMPT_COUNT as i64,FRAME_HEIGHT as i64,FRAME_WIDTH as i64]));
+                }
+            }
+            Ok((image.to_device(device),truth.to_device(device),weights.to_device(device)))
         }
     }
     fn loss(logits: &Tensor, truth: &Tensor, weights: &Tensor) -> Tensor {
@@ -662,6 +787,9 @@ mod cuda {
         /// ShadowCropNoise plus RAW-domain optics: per-block light colour,
         /// glare, defocus/motion blur and uncompensated dim light.
         ShadowCropOptics,
+        /// ShadowCropOptics plus viewing distance: half of each batch is
+        /// shrunk to 0.5-0.83x (an eye up to twice as far from the camera).
+        ShadowCropOpticsDistance,
     }
 
     impl TrainingAugmentation {
@@ -672,8 +800,13 @@ mod cuda {
                 "mixed-shadow-crop-v1" => Ok(Self::MixedShadowCrop),
                 "shadow-crop-noise-v1" => Ok(Self::ShadowCropNoise),
                 "shadow-crop-optics-v1" => Ok(Self::ShadowCropOptics),
+                "shadow-crop-optics-distance-v1" => Ok(Self::ShadowCropOpticsDistance),
                 _ => Err(format!("unknown Student training augmentation: {label}")),
             }
+        }
+        /// RAW-domain optics (and everything beneath it).
+        fn optics(self) -> bool {
+            matches!(self, Self::ShadowCropOptics | Self::ShadowCropOpticsDistance)
         }
         fn label(self) -> &'static str {
             match self {
@@ -682,6 +815,7 @@ mod cuda {
                 Self::MixedShadowCrop => "mixed-shadow-crop-v1",
                 Self::ShadowCropNoise => "shadow-crop-noise-v1",
                 Self::ShadowCropOptics => "shadow-crop-optics-v1",
+                Self::ShadowCropOpticsDistance => "shadow-crop-optics-distance-v1",
             }
         }
     }
@@ -1001,7 +1135,7 @@ mod cuda {
         let architecture=std::env::var("BUTTERCUP_EYE_STUDENT_TRAIN_ARCHITECTURE").unwrap_or_else(|_|"rgb".into());
         let raw_native=architecture=="raw16-v1";
         let luma_context=if raw_native {false} else {training_luma_context(&architecture)?};
-        if matches!(augmentation, TrainingAugmentation::ShadowCropNoise | TrainingAugmentation::ShadowCropOptics) && !raw_native {
+        if (augmentation == TrainingAugmentation::ShadowCropNoise || augmentation.optics()) && !raw_native {
             return Err("shadow-crop-noise-v1 models RAW sensor noise; use raw16-v1".into());
         }
         let initial_model =
@@ -1010,7 +1144,7 @@ mod cuda {
         tch::set_num_threads(2);
         tch::manual_seed(17091);
         let device = Device::Cuda(0);
-        let light_noise = matches!(augmentation, TrainingAugmentation::ShadowCropNoise | TrainingAugmentation::ShadowCropOptics)
+        let light_noise = (augmentation == TrainingAugmentation::ShadowCropNoise || augmentation.optics())
             .then(|| LightNoiseModel::load(device)).transpose()?;
         let data = Dataset::load(data_path,raw_native)?;
         if data.manifest["schema"]!="buttercup-eye-student-teacher-v2" {
@@ -1087,7 +1221,7 @@ mod cuda {
             let mut loss_sum = 0.0;
             let mut batches = 0;
             for ids in train.chunks(12) {
-                let (mut image, mut truth, weights) = data.batch(ids, device);
+                let (mut image, mut truth, weights) = data.training_batch(ids, device, &mut random_u)?;
                 // RAW channels are registered continuous fields, not a Bayer
                 // mosaic. Their channel identity survives spatial transforms.
                 if random_u() % 2 == 0 {
@@ -1097,18 +1231,31 @@ mod cuda {
                 // Same affine for image and labels; never a completed-ellipse target.
                 let n = ids.len() as i64;
                 let angles = (Tensor::rand([n], (Kind::Float, device)) - 0.5) * 0.25;
-                let spatial = matches!(augmentation, TrainingAugmentation::ShadowCrop | TrainingAugmentation::ShadowCropNoise | TrainingAugmentation::ShadowCropOptics)
+                let spatial = matches!(augmentation, TrainingAugmentation::ShadowCrop | TrainingAugmentation::ShadowCropNoise) || augmentation.optics()
                     || (augmentation == TrainingAugmentation::MixedShadowCrop
                         && random_u() % 4 == 0);
-                let scales = Tensor::rand([n], (Kind::Float, device))
+                let mut scales = Tensor::rand([n], (Kind::Float, device))
                     * if spatial { 0.4 } else { 0.2 }
                     + if spatial { 0.8 } else { 0.9 };
-                let c = angles.cos() * &scales;
-                let s = angles.sin() * scales;
+                if augmentation == TrainingAugmentation::ShadowCropOpticsDistance {
+                    // The affine maps output to input, so a grid scale of
+                    // 1.2-2.0 shows the eye at 0.83-0.5x: viewing from up to
+                    // twice as far. Leaning back 1.5x measured 0.6x live.
+                    let far = Tensor::rand([n], (Kind::Float, device)).lt(0.5).to_kind(Kind::Float);
+                    let distant = Tensor::rand([n], (Kind::Float, device)) * 0.8 + 1.2;
+                    scales = &far * distant + (far.ones_like() - &far) * scales;
+                }
+                // Oversized frames already have a genuine randomly positioned
+                // window. Do not translate/rotate that window into replicated edges.
+                let cropped: Vec<f32> = ids.iter().map(|i| if data.crop_parents[*i as usize].is_some() {1.} else {0.}).collect();
+                let cropped = Tensor::from_slice(&cropped).to_device(device);
+                let legacy = cropped.ones_like() - &cropped;
+                let c = angles.cos() * &scales * &legacy + &cropped;
+                let s = angles.sin() * scales * &legacy;
                 // +/- half the normalized grid means +/- one quarter ROI:
                 // covers the observed 70px vertical reframe in a 280px ROI.
                 let shift = (Tensor::rand([n, 2], (Kind::Float, device)) - 0.5)
-                    * if spatial { 1.0 } else { 0.16 };
+                    * if spatial { 1.0 } else { 0.16 } * legacy.unsqueeze(1);
                 let theta = Tensor::stack(
                     &[
                         Tensor::stack(&[c.shallow_clone(), -&s, shift.select(1, 0)], 1),
@@ -1125,7 +1272,7 @@ mod cuda {
                     truth=warped_truth; valid=mask;
                 }else{(image, truth, valid) = resample_training_pair(&image, &truth, &grid, spatial);}
                 let mut gain = Tensor::rand([n,3,1,1],(Kind::Float,device))*0.35+0.80;
-                if augmentation == TrainingAugmentation::ShadowCropOptics {
+                if augmentation.optics() {
                     gain = optics_block_gains(n, device);
                 } else if raw_native {
                     let colors:Vec<i64>=(0..16).map(|c|match (c/4<2,c%4<2) {(true,true)=>0,(false,false)=>2,_=>1}).collect();
@@ -1140,7 +1287,7 @@ mod cuda {
                 // Light before the lens (glare), then optics (blur), then the
                 // sensor (photon noise, clipping): the physical order.
                 let mut saturated = None;
-                if augmentation == TrainingAugmentation::ShadowCropOptics {
+                if augmentation.optics() {
                     image = optics_glare(&image, &truth);
                     let mut random = || random_u() as f64 / u64::MAX as f64;
                     image = optics_blur(&image, &mut random);
@@ -1150,7 +1297,7 @@ mod cuda {
                 }
                 // Photon counts follow the final illumination: noise last.
                 if let Some(model) = &light_noise {
-                    image = if augmentation == TrainingAugmentation::ShadowCropOptics {model.apply_mixed(&image)} else {model.apply(&image)};
+                    image = if augmentation.optics() {model.apply_mixed(&image)} else {model.apply(&image)};
                 }
                 let valid = match (valid, saturated) {
                     (Some(valid), Some(sat)) => {
@@ -1199,9 +1346,15 @@ mod cuda {
             "training_source":source,"weights_sha256":hash_file(model_path)?,
             "derived_context":if luma_context {luma_context_contract()} else {Value::Null},
             "training_augmentation":augmentation.label(),"training_seed":17091,
+            "training_crops":{"version":"native-raw-window-v1","parent_frames":data.crop_parents.iter().filter(|p|p.is_some()).count(),
+                "sampling":"uniform integer window offsets per training visit; parent split retained; native sensor origin updated before RAW16 preparation",
+                "rng":"shared xorshift64 shuffle/crop/augmentation stream; initial state 0x67c9f48b",
+                "evaluation":"deterministic centered window stored in cache","extra_affine_for_crop_parents":false},
             "light_noise_model":light_noise.as_ref().map(|m|json!({"light_range":m.light_range,"signal_floor_codes":m.signal_floor,"model":m.source,
-                "uncompensated_fraction":if augmentation==TrainingAugmentation::ShadowCropOptics {0.5} else {0.0}})),
-            "optics_augmentation":(augmentation==TrainingAugmentation::ShadowCropOptics).then(||json!({
+                "uncompensated_fraction":if augmentation.optics() {0.5} else {0.0}})),
+            "distance_augmentation":(augmentation==TrainingAugmentation::ShadowCropOpticsDistance).then(||json!({
+                "shrunk_fraction":0.5,"eye_scale_range":[0.5,0.83],"outside_native_crop":"edge-replicated, excluded from loss"})),
+            "optics_augmentation":augmentation.optics().then(||json!({
                 "block_gain_range":[0.5,2.0],"glare_sigma_native_px":[1.5,15.0],"glare_peak_full_scale":[0.3,1.5],
                 "glare_on_iris_boundary_fraction":0.5,"defocus_sigma_photosites_max":1.5,"motion_photosites_max":2.0,
                 "saturated_pixels":"excluded from loss"})),
@@ -1214,6 +1367,28 @@ mod cuda {
             "elapsed_seconds":started.elapsed().as_secs_f64(),"history":history,"experimental":true,
             "contract":"fixed semantic mask student, not a learned 3D pose or calibrated confidence; shared RAW/conic/gaze gates remain authoritative"}),
         )
+    }
+    /// Frozen CPU comparison on identical cache labels, split by real/synthetic
+    /// origin. Does not train, select checkpoints or invoke a CUDA fallback.
+    fn score_cache(data_path: &Path, model_path: &Path, output: &Path) -> Result<(), String> {
+        runtime_output(output)?;
+        tch::set_num_threads(2);
+        let model=Model::load_on_device(model_path,Device::Cpu)?;
+        let data=Dataset::load(data_path,model.raw_native)?;
+        let mut groups=serde_json::Map::new();
+        for split in ["validation","test"] {
+            for synthetic in [false,true] {
+                let ids:Vec<i64>=data.rows.iter().enumerate().filter(|(_,r)| {
+                    r["input"]["student_split"]==split && r["input"].get("synthetic").is_some()==synthetic
+                }).map(|(i,_)|i as i64).collect();
+                if ids.is_empty() {continue;}
+                let (_,report)=score(&model.net,&data,&ids,Device::Cpu);
+                groups.insert(format!("{split}_{}",if synthetic {"synthetic"}else{"real"}),report);
+            }
+        }
+        write_json(output,&json!({"model":model_path,"weights_sha256":hash_file(model_path)?,
+            "dataset":data_path,"device":"cpu","groups":groups,
+            "scope":"frozen mask IoU against renderer/SAM labels; not anatomical 3D or human-label accuracy"}))
     }
     fn evaluate(data_path: &Path, model_path: &Path, output: &Path) -> Result<(), String> {
         runtime_output(output)?;
@@ -1470,7 +1645,7 @@ mod cuda {
         writer.flush().map_err(|e| e.to_string())
     }
     pub fn run_cli(mut args: impl Iterator<Item = String>) -> Result<(), String> {
-        let command=args.next().ok_or("expected export INDEX DIRECTORY | train DATA MODEL EPOCHS | evaluate DATA MODEL OUTPUT | replay[-paired] INDEX sam|student OUTPUT")?;
+        let command=args.next().ok_or("expected export INDEX DIRECTORY | export-exact INDEX MASKS DIRECTORY | train DATA MODEL EPOCHS | evaluate DATA MODEL OUTPUT | replay[-paired] INDEX sam|student OUTPUT")?;
         let a = PathBuf::from(args.next().ok_or("missing input")?);
         let b = PathBuf::from(args.next().ok_or("missing output/model")?);
         let c = args.next();
@@ -1479,6 +1654,7 @@ mod cuda {
         }
         match command.as_str() {
             "export" if c.is_none() => export(&a, &b),
+            "export-exact" => export_exact(&a, &b, Path::new(&c.ok_or("missing output directory")?)),
             "train" => train(
                 &a,
                 &b,
@@ -1487,6 +1663,7 @@ mod cuda {
                     .map_err(|_| "invalid epochs")?,
             ),
             "evaluate" => evaluate(&a, &b, Path::new(&c.ok_or("missing report")?)),
+            "score-cache" => score_cache(&a, &b, Path::new(&c.ok_or("missing report")?)),
             "replay" | "replay-paired" => replay(
                 &a,
                 b.to_str().ok_or("invalid backend")?,
@@ -1632,6 +1809,14 @@ mod cuda {
             let dark = means.le(50.0 + 0.25 * (1023.0 * 0.3 - 50.0) + 8.0).sum(Kind::Int64).int64_value(&[]);
             assert_eq!(bright + dark, 32, "each frame is either gain-compensated or left dim");
             assert!(bright > 0 && dark > 0);
+        }
+
+        #[test]
+        fn distance_augmentation_round_trips_and_keeps_raw_optics() {
+            let a = TrainingAugmentation::parse("shadow-crop-optics-distance-v1").unwrap();
+            assert_eq!(a.label(), "shadow-crop-optics-distance-v1");
+            assert!(a.optics() && TrainingAugmentation::ShadowCropOptics.optics());
+            assert!(!TrainingAugmentation::ShadowCropNoise.optics());
         }
 
         #[test]

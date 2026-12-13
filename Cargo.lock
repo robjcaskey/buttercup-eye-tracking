@@ -144,6 +144,9 @@ dependencies = [
  "softbuffer",
  "tch",
  "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-plasma",
+ "wayland-protocols-wlr",
  "winit",
  "zip",
 ]
