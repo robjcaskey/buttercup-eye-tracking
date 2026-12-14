@@ -608,6 +608,17 @@ fn apply_paired_queue_budget(
 // Key repeat may arrive much faster than a bounded camera-control round trip.
 // Coalesce those events and issue at most one physical VCM/exposure write per
 // interval so manual tuning cannot starve the lossless RAW packet consumer.
+/// A selected eye must stay without eye structure this long before Buttercup
+/// treats it as lost and starts a global MediaPipe reacquisition. A normal
+/// blink (close, closed, reopen) lasts about 0.1-0.4 s, and the ~90 ms RAW
+/// exposures either side of it are blurred, so a frame count (5 frames =
+/// 0.5 s at 10 fps, 0.125 s at 40 fps) tripped on blinks (Rob 2026-12-13:
+/// hitching on every blink). At 1.0 s it still fired: after a blink the
+/// sparse border check stayed invalid for 1.06-1.67 s (median 1.37 s, 120
+/// triggers) on frames showing the eye open again. Rob 2026-12-13: extend the
+/// gone time until a blink detection model works; "another half second
+/// maybe" -> 1.5 s (UNSOURCED; the 1.0 s runs reached 1.67 s).
+const EYE_LOSS_MIN: Duration = Duration::from_millis(1500);
 const MANUAL_CAMERA_STEP_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const PUPIL_CENTER_HEALTH: &str = "PUPIL_CENTER_HEALTH:";
 const FATAL_ROUGH_FOCUS: &str = "FATAL_ROUGH_FOCUS:";
@@ -29633,6 +29644,17 @@ fn compatible_context_nudge(correction: i32, sam_offset: i32) -> i32 {
     }
 }
 
+/// Fine sensor bands start on a multiple of 4 rows: the quad-Bayer mosaic
+/// restarts at the read-out window's first row and every RAW consumer here
+/// phases it from absolute sensor rows (Podbay d7552ac, real crops 6477/6606).
+/// Rounds down, or up when rounding down would leave `lower`.
+fn align_band_origin_y(origin_y: u32, lower: u32, upper: u32) -> u32 {
+    let down = origin_y & !3;
+    if down >= lower { return down; }
+    let up = (origin_y + 3) & !3;
+    if up <= upper { up } else { down }
+}
+
 /// Keep spare scan lines around both eye crops before either hits the band
 /// edge. Tight bilateral packing reduces the guard rather than causing churn.
 fn anticipatory_sensor_band_origin(origin_y: i32, height: i32, top: i32, bottom: i32) -> Option<i32> {
@@ -29644,8 +29666,8 @@ fn anticipatory_sensor_band_origin(origin_y: i32, height: i32, top: i32, bottom:
     if top - origin_y >= guard && origin_y + height - bottom >= guard {
         return None;
     }
-    let centered = ((top + bottom - height) / 2).clamp(0, SENSOR_HEIGHT as i32 - height) & !1;
-    let nudged = (origin_y + (centered - origin_y).clamp(-48, 48)) & !1;
+    let centered = ((top + bottom - height) / 2).clamp(0, SENSOR_HEIGHT as i32 - height) & !3;
+    let nudged = (origin_y + (centered - origin_y).clamp(-48, 48)) & !3;
     (nudged != origin_y && top >= nudged && bottom <= nudged + height).then_some(nudged)
 }
 
@@ -29721,6 +29743,8 @@ struct RawRoiTracker {
     valid_seen: [bool; 2],
     centered_frames: [u32; 2],
     invalid_frames: [u32; 2],
+    /// When each eye's current run of invalid frames began (blink-aware loss).
+    invalid_since: [Option<Instant>; 2],
     context_anchor: Option<ContextFrame>,
     context_previous: Option<ContextFrame>,
     context_bootstrap: bool,
@@ -30152,6 +30176,7 @@ impl RawRoiTracker {
             valid_seen: [false; 2],
             centered_frames: [0; 2],
             invalid_frames: [0; 2],
+            invalid_since: [None; 2],
             context_anchor: None,
             context_previous,
             context_bootstrap,
@@ -30216,6 +30241,7 @@ impl RawRoiTracker {
         }
         if !strong {
             self.invalid_frames[eye_index] = self.invalid_frames[eye_index].saturating_add(1);
+            self.note_invalid_start(eye_index);
             if self.invalid_frames[eye_index] == 3 {
                 eprintln!(
                     "RAW anatomical identity guard marked {} OCCLUDED/HELD; its slot cannot be populated by {}",
@@ -30223,10 +30249,11 @@ impl RawRoiTracker {
                     subject_eye_label(1 - eye_index),
                 );
             }
-            if enforce_presence && self.invalid_frames[eye_index] >= 5 {
+            if enforce_presence && self.invalid_frames[eye_index] >= 5 && self.eye_absent_past_blink(eye_index) {
                 return Self::request_mediapipe_reacquisition(&format!(
-                    "selected {} ROI failed eye-presence confidence for five RAW exposures",
-                    subject_eye_label(eye_index)
+                    "selected {} ROI failed eye-presence confidence for five RAW exposures over {:.2}s",
+                    subject_eye_label(eye_index),
+                    self.invalid_since[eye_index].map_or(0.0, |t| t.elapsed().as_secs_f64()),
                 ));
             }
             if self.invalid_frames[eye_index] == 30 {
@@ -30329,7 +30356,21 @@ impl RawRoiTracker {
             self.valid_seen[eye_index] = true;
         } else {
             self.invalid_frames[eye_index] = self.invalid_frames[eye_index].saturating_add(1);
+            self.note_invalid_start(eye_index);
         }
+    }
+
+    fn note_invalid_start(&mut self, eye_index: usize) {
+        if self.invalid_frames[eye_index] <= 1 || self.invalid_since[eye_index].is_none() {
+            self.invalid_since[eye_index] = Some(Instant::now());
+        }
+    }
+
+    /// A blink or brief lid closure is not loss of the eye: the invalid run
+    /// must outlast EYE_LOSS_MIN before it can trigger a global reacquisition.
+    fn eye_absent_past_blink(&self, eye_index: usize) -> bool {
+        self.invalid_frames[eye_index] > 0
+            && self.invalid_since[eye_index].is_some_and(|since| since.elapsed() >= EYE_LOSS_MIN)
     }
 
     fn observe_temporal_feature_presence(&mut self, eye_index: usize) {
@@ -31160,10 +31201,10 @@ impl RawRoiTracker {
             // identity-safe motion was handled above; once the selected eye
             // really leaves the ROI, the five-frame loss path remains well
             // below the half-second reacquisition requirement.
-            let focus_eye_still_present = !fine_eye_lost;
+            let focus_eye_still_present = !(fine_eye_lost && self.eye_absent_past_blink(required_eye.min(1)));
             if self.context_failures >= failure_limit && !focus_eye_still_present {
                 self.context_previous = Some(current);
-                let reason = if fine_eye_lost {
+                let reason = if !focus_eye_still_present {
                     format!(
                         "fixed anatomical eye keyframe and selected fine-eye structure were both lost for {failure_limit} RAW exposures"
                     )
@@ -31291,7 +31332,7 @@ impl RawRoiTracker {
                 let center = (top + bottom) / 2;
                 let origin_y = (center - self.window.1 / 2)
                     .clamp(0, SENSOR_HEIGHT as i32 - self.window.1)
-                    & !1;
+                    & !3;
                 return Err(format!("{FINE_SENSOR_REFRAME}{origin_y}"));
             }
             return Self::request_mediapipe_reacquisition(
@@ -31453,7 +31494,7 @@ fn manual_roi_config(current: &Config, eyes: [(u32, u32); 2]) -> Result<Config, 
     let mut origin_y = average_center_y
         .saturating_sub((FINE_SENSOR_WINDOW_HEIGHT / 2) as u64)
         .clamp(lower_origin_y as u64, upper_origin_y as u64) as u32;
-    origin_y &= !1;
+    origin_y = align_band_origin_y(origin_y, lower_origin_y, upper_origin_y);
 
     let mut next = current.clone();
     next.origin = (0, origin_y);
@@ -31634,7 +31675,7 @@ fn tracking_config_from_sensor_centers(
     let upper_origin_y = minimum_y.min(6000 - window.1);
     let mut origin_y = (average_y - window.1 as i64 / 2)
         .clamp(lower_origin_y as i64, upper_origin_y as i64) as u32;
-    origin_y &= !1;
+    origin_y = align_band_origin_y(origin_y, lower_origin_y as u32, upper_origin_y as u32);
     let origin_x = 0;
     let mut next = current.clone();
     next.origin = (origin_x, origin_y);
@@ -31756,6 +31797,9 @@ fn apply_eye_config(config: &Config) -> Result<(), String> {
                 config.window_size.1,
             ));
         }
+    }
+    if config.origin.1 % 4 != 0 {
+        eprintln!("CFA_PHASE_WARNING: fine sensor band origin y={} is not a multiple of 4; quad-Bayer colour rows are swapped for this band", config.origin.1);
     }
     let response = camera_line_command(
         &config.camera,
@@ -46735,7 +46779,7 @@ fn parse_config() -> Result<Config, String> {
         model_streams: Vec::new(),
         // These coordinates are only a bounded warm-start seed. Runtime
         // context tracking and semantic reacquisition own later relocation.
-        origin: environment_pair("BUTTERCUP_SENSOR_ORIGIN", (0, 3250))?,
+        origin: environment_pair("BUTTERCUP_SENSOR_ORIGIN", (0, 3248))?,
         eyes: [
             environment_pair("BUTTERCUP_LEFT_EYE", (3428, 3328))?,
             environment_pair("BUTTERCUP_RIGHT_EYE", (4472, 3468))?,
@@ -51588,6 +51632,7 @@ mod tests {
         assert_eq!(tracker.context_failures, CONTEXT_FAILURE_FRAMES * 2);
 
         tracker.invalid_frames[0] = 3;
+        tracker.invalid_since[0] = Some(Instant::now() - EYE_LOSS_MIN);
         let error = tracker
             .observe_context(
                 (0, 2000),
@@ -71700,6 +71745,11 @@ mod segmentation_presence_tests {
         assert_eq!(held.invalid_frames[0], 0, "held frames must not accumulate toward reacquisition");
 
         let mut unheld = tracker();
+        let blink = (0..10).find_map(|_| {
+            unheld.observe(0, (1168, 2128), (384, 256), (192.0, 128.0), 0.0, 0, true, false).err()
+        });
+        assert!(blink.is_none(), "a run shorter than EYE_LOSS_MIN is a blink, not loss");
+        unheld.invalid_since[0] = Some(Instant::now() - EYE_LOSS_MIN);
         let triggered = (0..10).find_map(|_| {
             unheld.observe(0, (1168, 2128), (384, 256), (192.0, 128.0), 0.0, 0, true, false).err()
         });

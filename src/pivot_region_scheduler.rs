@@ -422,7 +422,7 @@ impl PivotRegionScheduler {
             }
         }
         let c = self.config;
-        let current = current_band_y.min(c.sensor_size[1] - c.band_height) & !1;
+        let current = current_band_y.min(c.sensor_size[1] - c.band_height) & !3;
         let placements: Vec<_> = self
             .tracks
             .iter()
@@ -448,6 +448,10 @@ impl PivotRegionScheduler {
                     & !1,
             );
         }
+        // The quad-Bayer mosaic restarts at the read-out window's first row, and
+        // Buttercup's RAW consumers phase it from absolute sensor rows; a band on
+        // a row = 2 (mod 4) swaps colour rows. Only bands on multiples of 4.
+        let mut origins: Vec<u32> = origins.into_iter().flat_map(|o| [o & !3, (o + 3) & !3]).collect();
         origins.sort_unstable();
         origins.dedup();
         let mut best_score = -1.0;
