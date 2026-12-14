@@ -113,6 +113,7 @@ pub fn raw10_color_preview(
 pub struct DisplayColorBalance {
     white_balance: Option<[f64; 3]>,
     luma_range: Option<[f64; 2]>,
+    median_reference: Option<f64>,
 }
 
 impl DisplayColorBalance {
@@ -127,6 +128,20 @@ impl DisplayColorBalance {
         }
         self.white_balance = Some(balance);
         balance
+    }
+
+    /// Display-only brightness steadying (Rob 2026-12-13: the preview pulsed
+    /// as a video on the screen lit his face). Each frame is scaled so its
+    /// median above the dark end follows a slow reference; the reference
+    /// still follows lasting light changes over ~10 s. ALPHA and the gain
+    /// clamp are UNSOURCED. Tracking never sees this.
+    fn steady_gain(&mut self, median_above_dark: f64) -> f64 {
+        const ALPHA: f64 = 0.01;
+        let median = median_above_dark.max(1.0);
+        let mut reference = self.median_reference.unwrap_or(median);
+        reference += (median - reference) * ALPHA;
+        self.median_reference = Some(reference);
+        (reference / median).clamp(0.25, 4.0)
     }
 
     fn smooth_luma_range(&mut self, low: u16, high: u16) -> (f64, f64) {
@@ -306,6 +321,22 @@ pub fn color_preview(
             }
             luma.push(local_luma as u16);
             rgb.push(pixel);
+        }
+    }
+    if let Some(balance) = display_balance.as_deref_mut() {
+        let (dark, _) = percentile_range(&luma);
+        let mut sorted = luma.clone();
+        let middle = sorted.len() / 2;
+        let median = *sorted.select_nth_unstable(middle).1;
+        let gain = balance.steady_gain(f64::from(median.saturating_sub(dark)));
+        let dark = f64::from(dark);
+        for pixel in &mut rgb {
+            for channel in pixel.iter_mut() {
+                *channel = dark + (*channel - dark) * gain;
+            }
+        }
+        for value in &mut luma {
+            *value = (dark + (f64::from(*value) - dark) * gain).round().clamp(0.0, 65535.0) as u16;
         }
     }
     let (candidate_low, candidate_high) = percentile_range(&luma);

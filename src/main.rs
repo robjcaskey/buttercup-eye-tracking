@@ -388,6 +388,12 @@ const AUTO_EXPOSURE_MIN_LINES: u16 = 32;
 // retaining roughly 10 Hz-class fine tracking in the current sensor mode.
 const AUTO_EXPOSURE_MAX_LINES: u16 = 2_800;
 const AUTO_EXPOSURE_INTERVAL: Duration = Duration::from_millis(250);
+/// Compat-path AE debounce (Rob 2026-12-13: brightness pulsed while a video on
+/// the screen lit his face). Compat models meter on the median p90 of the last
+/// second of frames, need most of that second metered at the current exposure
+/// before stepping, and restart the window after every step. UNSOURCED.
+const COMPAT_AE_METER_WINDOW: Duration = Duration::from_millis(1000);
+const COMPAT_AE_METER_MIN_SPAN: Duration = Duration::from_millis(750);
 const EDGE_CANDIDATE_CONTRAST_PERCENT: u16 = 255;
 const SYMMETRIC_FOCUS_PROBE_STEP: u16 = 8;
 const SYMMETRIC_FOCUS_MIN_GAIN: f64 = 0.025;
@@ -32721,6 +32727,7 @@ fn receive(
         );
     }
     let mut last_auto_exposure = Instant::now() - AUTO_EXPOSURE_INTERVAL;
+    let mut compat_ae_meters: VecDeque<(Instant, u16)> = VecDeque::new();
     let mut next_manual_focus_step = Instant::now();
     let mut next_manual_exposure_step = Instant::now();
     let mut manual_roi_hold = initial_manual_roi_hold;
@@ -34336,13 +34343,31 @@ fn receive(
                     }
                 }
                 let exposure_meter = auto_exposure_meter_raw10(&raw);
+                let compat_ae = stream_frame_path == frame_meta::FramePath::Compat;
+                if compat_ae {
+                    let now = Instant::now();
+                    compat_ae_meters.push_back((now, exposure_meter));
+                    while compat_ae_meters.front().is_some_and(|(at, _)| now.duration_since(*at) > COMPAT_AE_METER_WINDOW) {
+                        compat_ae_meters.pop_front();
+                    }
+                }
+                let step_meter = if !compat_ae {
+                    Some(exposure_meter)
+                } else if compat_ae_meters.front().is_some_and(|(at, _)| at.elapsed() >= COMPAT_AE_METER_MIN_SPAN) {
+                    let mut values: Vec<u16> = compat_ae_meters.iter().map(|(_, v)| *v).collect();
+                    values.sort_unstable();
+                    Some(values[values.len() / 2])
+                } else {
+                    None
+                };
                 if let Ok(mut state) = shared.lock() {
                     state.exposure_meter_raw10 = Some(exposure_meter);
                     state.manual_exposure = manual_exposure;
                 }
                 if !camera_maintenance.busy {
                     let auto_due=!manual_exposure && last_auto_exposure.elapsed()>=AUTO_EXPOSURE_INTERVAL
-                        && camera_automation_allowed(&shared);
+                        && camera_automation_allowed(&shared) && step_meter.is_some();
+                    let exposure_meter=step_meter.unwrap_or(exposure_meter);
                     let exposure_step=if auto_due {
                         shared.lock().ok().and_then(|state|state.exposure_actual.or(state.exposure_target))
                             .and_then(|current| {
@@ -34359,6 +34384,7 @@ fn receive(
                             meter_sequence:header.sequence,meter_timestamp_ns:header.timestamp_ns,poll})? {
                             if poll {last_focus_status=Instant::now();}
                             if auto_due {last_auto_exposure=Instant::now();}
+                            if exposure_step.is_some() {compat_ae_meters.clear();}
                         }
                     } else if auto_due {last_auto_exposure=Instant::now();}
                 }

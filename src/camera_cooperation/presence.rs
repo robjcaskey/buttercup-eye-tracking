@@ -2,6 +2,10 @@
 use super::*;
 const GAP: Duration = Duration::from_millis(250);
 const TTL_MS: u64 = 1000;
+/// How long one fresh, strong limbus measurement keeps the seat "present".
+/// At 0.5 s (the source-age limit) a dim room gave present in 4 of 20 samples
+/// and the screen turned off with Rob in front of it (2026-12-13). UNSOURCED.
+const PRESENCE_HOLD: Duration = Duration::from_millis(2000);
 pub(super) struct Publisher {
     scope: String,
     pub(super) seat_confirmed: bool,
@@ -26,9 +30,20 @@ impl Publisher {
     fn observe(&mut self, eye: usize, direct: bool, age: Option<Duration>, now: Instant) {
         if eye >= 2 { return; }
         // Repeated source delivery carries its original age and cannot renew it.
-        self.eyes[eye] = direct.then_some(age).flatten()
-            .and_then(|age| crate::mouse_output::MAX_SOURCE_AGE.checked_sub(age))
-            .and_then(|remaining| now.checked_add(remaining));
+        // Only a fresh direct measurement (younger than MAX_SOURCE_AGE) counts;
+        // it holds presence for PRESENCE_HOLD from its source time. A frame
+        // without a strong measurement neither renews nor erases the hold.
+        if !direct { return; }
+        let fresh = age.filter(|age| *age < crate::mouse_output::MAX_SOURCE_AGE);
+        let Some(age) = fresh else {
+            if age.is_none() { self.eyes[eye] = None; }
+            return;
+        };
+        let end = PRESENCE_HOLD.checked_sub(age).and_then(|remaining| now.checked_add(remaining));
+        self.eyes[eye] = match (self.eyes[eye], end) {
+            (Some(old), Some(new)) => Some(old.max(new)),
+            (_, new) => new,
+        };
     }
     fn payload(&mut self, lease: &Lease, now: Instant, ending: bool) -> Value {
         let remaining = if ending { None } else {
@@ -78,7 +93,11 @@ mod tests {
         assert_eq!(p.eyes[0],Some(end));
         p.observe(0,true,None,now); assert!(p.eyes[0].is_none());
         p.observe(0,true,Some(crate::mouse_output::MAX_SOURCE_AGE+Duration::from_millis(1)),now);
-        assert!(p.eyes[0].is_none());
-        p.observe(0,false,Some(Duration::ZERO),now); assert!(p.eyes[0].is_none());
+        assert!(p.eyes[0].is_none(), "a stale measurement starts no hold");
+        p.observe(0,true,Some(Duration::ZERO),now);
+        let held=p.eyes[0].unwrap();
+        assert_eq!(held, now+PRESENCE_HOLD);
+        p.observe(0,false,Some(Duration::ZERO),now+Duration::from_millis(300));
+        assert_eq!(p.eyes[0],Some(held), "a miss neither renews nor erases the hold");
     }
 }
